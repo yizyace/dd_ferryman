@@ -39,7 +39,14 @@ pub async fn serve(socket: UdpSocket) -> Result<()> {
 }
 
 pub(crate) fn handle_query(data: &[u8]) -> Result<Vec<u8>> {
-    let query = Packet::parse(data).context("failed to parse DNS query")?;
+    let mut question = only_the_question(data).context("not a DNS query")?;
+    let Ok(query) = Packet::parse(&question) else {
+        // A record type that `simple_dns` does not know, so there is none here.
+        // Saying so keeps macOS from waiting for five seconds.
+        question[2] |= 0x80; // This is a reply,
+        question[3] = 0; // and all is well.
+        return Ok(question);
+    };
 
     let mut response = Packet::new_reply(query.id());
 
@@ -76,6 +83,23 @@ pub(crate) fn handle_query(data: &[u8]) -> Result<Vec<u8>> {
     response
         .build_bytes_vec()
         .context("failed to build DNS response")
+}
+
+/// Cuts a query down to its header and first question, which is all there is to
+/// answer. `None` if it is something else.
+fn only_the_question(data: &[u8]) -> Option<Vec<u8>> {
+    if data.get(2)? & 0x80 != 0 {
+        return None; // A reply.
+    }
+    // A name is a list of labels with their lengths, up to an empty one.
+    let mut end = 12;
+    while let length @ 1.. = *data.get(end)? {
+        end += 1 + usize::from(length);
+    }
+    end += 1 + 4; // The empty label, then type and class.
+    let mut question = data.get(..end)?.to_vec();
+    question[4..12].copy_from_slice(&[0, 1, 0, 0, 0, 0, 0, 0]);
+    Some(question)
 }
 
 fn identity() -> Result<TXT<'static>> {
@@ -181,6 +205,40 @@ mod tests {
             let soa = &response.name_servers[0];
             assert_eq!(soa.name.to_string(), "test", "{label}");
             assert!(matches!(soa.rdata, RData::SOA(_)), "{label}: {soa:?}");
+        }
+    }
+
+    /// One of these made every lookup slow before: macOS starts asking for a
+    /// new type, gets no usable answer and waits.
+    #[test]
+    fn types_nobody_has_heard_of_get_an_answer_too() {
+        const SSHFP: u16 = 44;
+        for qtype in [SSHFP, 4711, u16::MAX] {
+            let query = wire_query("MyApp.test", qtype);
+            let response = handle_query(&query).unwrap();
+
+            assert_eq!(response[..2], query[..2], "{qtype}: ID");
+            assert_eq!(response[2..4], [0x81, 0x00], "{qtype}: flags");
+            assert_eq!(response[4..12], [0, 1, 0, 0, 0, 0, 0, 0], "{qtype}: counts");
+            assert_eq!(response[12..], query[12..], "{qtype}: question");
+        }
+    }
+
+    /// Or two servers could keep each other busy forever.
+    #[test]
+    fn replies_get_no_reply() {
+        for qtype in [A, 4711] {
+            let mut reply = wire_query("myapp.test", qtype);
+            reply[2] |= 0x80;
+
+            assert!(handle_query(&reply).is_err(), "{qtype}");
+        }
+    }
+
+    #[test]
+    fn garbage_is_ignored() {
+        for garbage in [&[][..], &[0; 11], &[0; 12], &[1; 40], &[0xC0; 40]] {
+            assert!(handle_query(garbage).is_err(), "{garbage:?}");
         }
     }
 
