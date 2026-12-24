@@ -1,8 +1,13 @@
 pub mod cli;
 pub mod commands;
 pub mod dns;
+pub mod health;
 pub mod paths;
+pub mod privilege;
 pub mod process;
 pub mod proxy;
 pub mod server;
+pub mod service;
+pub mod settings;
+pub mod setup;
 pub mod tls;

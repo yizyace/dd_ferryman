@@ -1,174 +1,105 @@
-use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::fmt::Display;
+use std::path::PathBuf;
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 
-use super::{PLIST_PATH, RESOLVER_PATH};
-use crate::{paths, process};
+use crate::privilege::User;
+use crate::service::{self, Service};
+use crate::settings::RESOLVER_PATH;
+use crate::{paths, process, setup};
 
-#[derive(Debug, PartialEq, Eq)]
-enum CleanupStep {
-    UnloadLaunchd,
-    StopProcess(u32),
-    RemovePidFile,
-    RemoveResolver,
-    RemoveCaCert(PathBuf),
-    RemoveDataDir(PathBuf),
-}
-
-fn detect_cleanup(
-    plist_exists: bool,
-    running_pid: Option<u32>,
-    resolver_exists: bool,
-    ca_cert_path: Option<PathBuf>,
-    data_dir: Option<PathBuf>,
-) -> Vec<CleanupStep> {
-    let mut steps = Vec::new();
-
-    if plist_exists {
-        steps.push(CleanupStep::UnloadLaunchd);
-    }
-    if let Some(pid) = running_pid {
-        steps.push(CleanupStep::StopProcess(pid));
-        steps.push(CleanupStep::RemovePidFile);
-    }
-    if resolver_exists {
-        steps.push(CleanupStep::RemoveResolver);
-    }
-    if let Some(path) = ca_cert_path {
-        steps.push(CleanupStep::RemoveCaCert(path));
-    }
-    if let Some(path) = data_dir {
-        steps.push(CleanupStep::RemoveDataDir(path));
-    }
-
-    steps
-}
-
-pub fn run() -> Result<()> {
-    let ca_cert_path = paths::ca_cert_path()?;
+/// Undoes `install`. Needs root, so that it is all or nothing: without it, the
+/// data would go while the trusted certificate stayed behind.
+pub fn run(user: User) -> Result<()> {
+    let service = Service::of(user.uid)?;
+    let resolver = PathBuf::from(RESOLVER_PATH.get());
+    let ca_cert = paths::ca_cert_path()?;
     let data_dir = paths::data_dir()?;
-    let pid_file_pid = process::read_pid()?;
+    let mut cleanup = Cleanup::default();
 
-    let running_pid = pid_file_pid.filter(|&pid| process::is_running(pid));
-
-    let steps = detect_cleanup(
-        Path::new(PLIST_PATH).exists(),
-        running_pid,
-        Path::new(RESOLVER_PATH).exists(),
-        ca_cert_path.exists().then_some(ca_cert_path),
-        data_dir.exists().then_some(data_dir),
-    );
-
-    if steps.is_empty() {
-        println!("dd-ferryman is not installed");
-        return Ok(());
+    // Comes first, because it waits for someone to type a password, and others
+    // may want to use dd-ferryman until then.
+    if ca_cert.exists() && setup::ca_is_trusted(&ca_cert) != Some(false) {
+        let done = "Removed trust in the certificate authority";
+        cleanup.step(done, setup::distrust_ca(&ca_cert));
     }
 
-    for step in &steps {
-        execute_step(step);
+    // From here on, a `start` would bring back what is already gone.
+    let _turn = service::wait_for_turn()?;
+    match service.remove() {
+        Ok(false) => {} // There was none.
+        result => cleanup.step("Removed the launchd service", result.map(drop)),
+    }
+    if setup::has_old_service() {
+        cleanup.step("Removed the old service", setup::remove_old_service());
+    }
+    for pid in process::listeners()? {
+        cleanup.step("Stopped dd-ferryman", process::stop(pid));
+    }
+    if setup::resolver_is_configured()? == Some(true) {
+        let done = format!("Removed {}", resolver.display());
+        cleanup.step(done, std::fs::remove_file(&resolver).map_err(Into::into));
+    }
+    // Keeps the certificate around as long as something is left to retry.
+    if data_dir.exists() && cleanup.failed == 0 {
+        let done = format!("Removed {}", data_dir.display());
+        cleanup.step(done, std::fs::remove_dir_all(&data_dir).map_err(Into::into));
     }
 
-    Ok(())
+    cleanup.finish()
 }
 
-fn execute_step(step: &CleanupStep) {
-    match step {
-        CleanupStep::UnloadLaunchd => {
-            let _ = Command::new("launchctl")
-                .args(["unload", PLIST_PATH])
-                .status();
-            let _ = std::fs::remove_file(PLIST_PATH);
-            println!("Removed dd-ferryman from automatically running");
-        }
-        CleanupStep::StopProcess(pid) => {
-            let _ = Command::new("kill").arg(pid.to_string()).status();
-            for _ in 0..20 {
-                std::thread::sleep(std::time::Duration::from_millis(100));
-                if !process::is_running(*pid) {
-                    break;
-                }
+#[derive(Default)]
+struct Cleanup {
+    done: usize,
+    failed: usize,
+}
+
+impl Cleanup {
+    /// Reports one step and carries on, so that one failure does not leave
+    /// everything after it behind too.
+    fn step(&mut self, done: impl Display, result: Result<()>) {
+        match result {
+            Ok(()) => {
+                self.done += 1;
+                println!("{done}");
             }
-            println!("Stopped dd-ferryman (PID: {pid})");
+            Err(e) => {
+                self.failed += 1;
+                eprintln!("Failed: {e:#}");
+            }
         }
-        CleanupStep::RemovePidFile => {
-            let _ = process::remove_pid();
+    }
+
+    fn finish(self) -> Result<()> {
+        match self {
+            Self { done: 0, failed: 0 } => println!("dd-ferryman is not installed"),
+            Self { failed: 0, .. } => println!("dd-ferryman is uninstalled"),
+            _ => bail!("dd-ferryman is only partly uninstalled, run this again to retry"),
         }
-        CleanupStep::RemoveResolver => {
-            let _ = std::fs::remove_file(RESOLVER_PATH);
-            println!("Removed domain 'test'");
-        }
-        CleanupStep::RemoveCaCert(path) => {
-            let _ = Command::new("security")
-                .args(["remove-trusted-cert", "-d"])
-                .arg(path)
-                .status();
-            println!("Removed dd-ferryman CA cert from macOS keychain");
-        }
-        CleanupStep::RemoveDataDir(path) => {
-            let _ = std::fs::remove_dir_all(path);
-            println!("Removed {}", path.display());
-        }
+        Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use anyhow::anyhow;
+
     use super::*;
 
     #[test]
-    fn cleanup_plan_nothing_installed() {
-        let steps = detect_cleanup(false, None, false, None, None);
-
-        assert!(steps.is_empty());
+    fn nothing_to_remove_is_a_success() {
+        assert!(Cleanup::default().finish().is_ok());
     }
 
     #[test]
-    fn cleanup_plan_full_install() {
-        let cert = PathBuf::from("/home/test/.dd-ferryman/ca/ca.crt");
-        let dir = PathBuf::from("/home/test/.dd-ferryman");
+    fn a_failed_step_is_not_hidden_by_later_ones() {
+        let mut cleanup = Cleanup::default();
 
-        let steps = detect_cleanup(
-            true,
-            Some(1234),
-            true,
-            Some(cert.clone()),
-            Some(dir.clone()),
-        );
+        cleanup.step("first", Err(anyhow!("no permission")));
+        cleanup.step("second", Ok(()));
 
-        assert_eq!(
-            steps,
-            vec![
-                CleanupStep::UnloadLaunchd,
-                CleanupStep::StopProcess(1234),
-                CleanupStep::RemovePidFile,
-                CleanupStep::RemoveResolver,
-                CleanupStep::RemoveCaCert(cert),
-                CleanupStep::RemoveDataDir(dir),
-            ]
-        );
-    }
-
-    #[test]
-    fn cleanup_plan_launchd_only() {
-        let steps = detect_cleanup(true, None, false, None, None);
-
-        assert_eq!(steps, vec![CleanupStep::UnloadLaunchd]);
-    }
-
-    #[test]
-    fn cleanup_plan_manual_start_only() {
-        let dir = PathBuf::from("/home/test/.dd-ferryman");
-
-        let steps = detect_cleanup(false, Some(5678), false, None, Some(dir.clone()));
-
-        assert_eq!(
-            steps,
-            vec![
-                CleanupStep::StopProcess(5678),
-                CleanupStep::RemovePidFile,
-                CleanupStep::RemoveDataDir(dir),
-            ]
-        );
+        assert_eq!(cleanup.done, 1);
+        assert!(cleanup.finish().is_err());
     }
 }

@@ -1,0 +1,257 @@
+#!/bin/bash
+# Sets up, upgrades and removes dd-ferryman for real, with the system keychain,
+# /etc/resolver, launchd and port 443. For throwaway Macs only.
+#
+# Usage: end_to_end.sh <path to dd-ferryman>
+set -euo pipefail
+
+if [ "${GITHUB_ACTIONS:-}" != true ]; then
+    echo "This changes what macOS trusts and removes ~/.dd-ferryman. It only runs on GitHub Actions." >&2
+    exit 1
+fi
+
+NEW=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
+OLD_URL=https://github.com/yizyace/dd_ferryman/releases/download/v0.1.1/dd-ferryman-0.1.1-universal-apple-darwin.tar.gz
+OLD_SHA256=e7aa9543cd8a39834f4037651a12e02db61ca4c15465aa45266aa7d9f7b17c6b
+
+DATA=$HOME/.dd-ferryman
+RESOLVER=/etc/resolver/test
+AGENT=$HOME/Library/LaunchAgents/com.dd-ferryman.plist
+OLD_SERVICE=/Library/LaunchDaemons/com.dd-ferryman.plist
+WORK=$(mktemp -d)
+
+# As with Homebrew, the path stays the same while the version behind it changes.
+FERRYMAN=$WORK/bin/dd-ferryman
+use_version() { ln -sfn "$1" "$FERRYMAN"; }
+
+step() { printf '\n=== %s\n' "$*"; }
+
+fail() {
+    echo "FAILED: $*" >&2
+    ps -axo user,pid,etime,command | grep '[d]d-ferryman' >&2 || true
+    tail -30 "$DATA/ferryman.log" >&2 || true
+    exit 1
+}
+
+# expect <exit code> <text in the output> <command...>
+expect() {
+    local code=$1 text=$2 actual=0
+    shift 2
+    echo "\$ ${*//$WORK\/bin\//}"
+    "$@" 2>&1 | tee "$WORK/output" || actual=$?
+    [ "$actual" = "$code" ] || fail "exit code $actual instead of $code"
+    grep -qF -- "$text" "$WORK/output" || fail "the output does not say: $text"
+}
+
+daemon_pid() { pgrep -x dd-ferryman || true; }
+
+runs_as() {
+    local users
+    users=$(ps -axco user=,command= | awk '$2 == "dd-ferryman" { print $1 }' | sort -u)
+    [ "$users" = "$1" ] || fail "dd-ferryman runs as '$users' instead of '$1'"
+}
+
+is_running_as_me() {
+    expect 0 "dd-ferryman is running (v" "$FERRYMAN" status
+    runs_as "$USER"
+}
+
+# Like a browser tab on a .test page: hangs up when the daemon does. macOS then
+# remembers the connection, and keeps the port for whoever ran that daemon.
+stay_connected() {
+    exec 3<>/dev/tcp/127.0.0.1/443
+    cat <&3 >/dev/null &
+    exec 3>&-
+}
+
+lookup_seconds() {
+    curl -s -o /dev/null --max-time 20 -w '%{time_namelookup}' "https://fresh-$RANDOM$RANDOM.test/"
+}
+
+serves_the_app() {
+    local body
+    # Without -k, so this also proves that macOS trusts the certificate.
+    body=$(curl -sS --max-time 20 https://e2e.test/) || fail "https://e2e.test does not work"
+    [ "$body" = "hello from the app" ] || fail "https://e2e.test says: $body"
+}
+
+# macOS takes a moment to notice a new file in /etc/resolver.
+wait_for_resolver() {
+    for _ in $(seq 20); do lookup_seconds >/dev/null && break; sleep 0.5; done
+}
+
+looks_names_up_quickly() {
+    local seconds
+    wait_for_resolver
+    for _ in 1 2 3; do
+        seconds=$(lookup_seconds) || fail "a .test name does not resolve"
+        echo "looked up a new name in ${seconds}s"
+        awk -v s="$seconds" 'BEGIN { exit !(s < 1) }' || fail "that is too slow"
+    done
+}
+
+everything_is_gone() {
+    local left
+    for left in "$DATA" "$RESOLVER" "$AGENT" "$OLD_SERVICE"; do
+        [ ! -e "$left" ] || fail "$left is still there"
+    done
+    [ -z "$(daemon_pid)" ] || fail "dd-ferryman is still running"
+    ! launchctl print "gui/$UID/com.dd-ferryman" >/dev/null 2>&1 || fail "the service is still loaded"
+}
+
+# To stop trusting a certificate, macOS opens a window and wants a password.
+# Nobody is here to type it, so for that one command something else steps in. It
+# keeps the certificate it was given, and does what an agent might do meanwhile.
+uninstall() {
+    keep_certificate
+    expect 0 "dd-ferryman is uninstalled" sudo env "PATH=$WORK/stubs:$PATH" "$FERRYMAN" uninstall
+    cmp "$WORK/untrusted.crt" "$WORK/ca.crt" || fail "that was not the certificate to stop trusting"
+    sudo rm "$WORK/untrusted.crt"
+    everything_is_gone
+}
+
+keep_certificate() { cp "$DATA/ca/ca.crt" "$WORK/ca.crt"; }
+same_certificate() { cmp "$DATA/ca/ca.crt" "$WORK/ca.crt" || fail "the certificate authority changed"; }
+
+nothing_belongs_to_root() {
+    [ -z "$(find "$DATA" -user root)" ] || fail "root still owns something in $DATA"
+}
+
+upgraded_cleanly() {
+    is_running_as_me
+    same_certificate
+    [ ! -e "$OLD_SERVICE" ] || fail "the old service is still there"
+    nothing_belongs_to_root
+    looks_names_up_quickly
+    serves_the_app
+}
+
+step "Prepare"
+mkdir -p "$WORK/bin" "$WORK/old" "$WORK/site" "$WORK/stubs" "$WORK/refuses"
+cat >"$WORK/stubs/security" <<EOF
+#!/bin/bash
+[ "\$1 \$2" = "remove-trusted-cert -d" ] || exec /usr/bin/security "\$@"
+cp "\$3" "$WORK/untrusted.crt"
+sudo -u "$USER" "$FERRYMAN" start
+EOF
+printf '#!/bin/bash\nexit 1\n' >"$WORK/refuses/security"
+chmod +x "$WORK/stubs/security" "$WORK/refuses/security"
+curl -sSfL "$OLD_URL" -o "$WORK/old.tar.gz"
+echo "$OLD_SHA256  $WORK/old.tar.gz" | shasum -a 256 -c -
+tar xzf "$WORK/old.tar.gz" -C "$WORK/old"
+OLD=$WORK/old/dd-ferryman
+echo "hello from the app" >"$WORK/site/index.html"
+# Not python3 -m http.server, which looks its own name up before it listens.
+# That can take a minute here.
+(cd "$WORK/site" && exec python3 -c '
+from http.server import SimpleHTTPRequestHandler
+from socketserver import ThreadingTCPServer
+ThreadingTCPServer(("127.0.0.1", 3000), SimpleHTTPRequestHandler).serve_forever()
+') >/dev/null 2>&1 &
+trap 'kill %1' EXIT
+curl -sS --retry 30 --retry-connrefused --retry-delay 1 http://127.0.0.1:3000/
+
+step "A new Mac"
+use_version "$NEW"
+expect 1 "sudo dd-ferryman install" "$FERRYMAN" start
+[ ! -e "$DATA" ] || fail "start left something behind"
+expect 1 "did not accept the certificate" sudo env "PATH=$WORK/refuses:$PATH" "$FERRYMAN" install
+nothing_belongs_to_root
+sudo mkdir -p "$(dirname "$RESOLVER")"
+echo "nameserver 127.0.0.1" | sudo tee "$RESOLVER" >/dev/null
+expect 0 "pointed to another DNS server" sudo "$FERRYMAN" install
+expect 0 "starts at login" "$FERRYMAN" status
+keep_certificate
+expect 0 "e2e.test" "$FERRYMAN" link --port 3000 --name e2e
+upgraded_cleanly
+
+step "It comes back after a crash"
+crashed=$(daemon_pid)
+stay_connected
+kill -9 "$crashed"
+for _ in $(seq 60); do "$FERRYMAN" status >/dev/null && break; sleep 0.25; done
+is_running_as_me
+[ "$(daemon_pid)" != "$crashed" ] || fail "it was not restarted"
+
+step "Stopping and starting needs no root"
+expect 0 "dd-ferryman stopped" "$FERRYMAN" stop
+expect 1 "dd-ferryman is not running" "$FERRYMAN" status
+expect 0 "dd-ferryman is running" "$FERRYMAN" start
+expect 0 "dd-ferryman is running" "$FERRYMAN" install
+
+step "Using sudo out of habit does not bring the root daemon back"
+expect 0 "dd-ferryman is running" sudo "$FERRYMAN" start
+expect 0 "dd-ferryman stopped" sudo "$FERRYMAN" stop
+expect 0 "dd-ferryman is running" sudo "$FERRYMAN" start
+expect 0 "other.test" sudo "$FERRYMAN" link --port 3001 --name other
+upgraded_cleanly
+
+step "Uninstall"
+expect 1 "sudo dd-ferryman uninstall" "$FERRYMAN" uninstall
+serves_the_app
+uninstall
+expect 0 "dd-ferryman is not installed" sudo "$FERRYMAN" uninstall
+echo "nameserver 127.0.0.1" | sudo tee "$RESOLVER" >/dev/null
+expect 0 "dd-ferryman is not installed" sudo "$FERRYMAN" uninstall
+[ -e "$RESOLVER" ] || fail "the resolver file of another tool is gone"
+sudo rm "$RESOLVER"
+
+step "Upgrade from 0.1.1, started by hand"
+use_version "$OLD"
+sudo "$FERRYMAN" start
+sleep 2
+runs_as root
+"$FERRYMAN" link --port 3000 --name e2e
+sudo "$FERRYMAN" link --port 3001 --name with-sudo
+keep_certificate
+wait_for_resolver
+if seconds=$(lookup_seconds); then
+    echo "0.1.1 looked up a new name in ${seconds}s"
+else
+    echo "0.1.1 failed to look up a new name"
+fi
+use_version "$NEW"
+expect 0 "older version that runs as root" "$FERRYMAN" status
+expect 0 "will not survive a restart" "$FERRYMAN" start
+runs_as root
+stay_connected
+expect 0 "Waiting for macOS to release port 443" sudo "$FERRYMAN" install
+upgraded_cleanly
+rm "$AGENT" # launchd remembers it all the same.
+uninstall
+
+step "Upgrade from 0.1.1, installed as a service"
+use_version "$OLD"
+sudo "$FERRYMAN" install
+sleep 2
+runs_as root
+"$FERRYMAN" link --port 3000 --name e2e
+keep_certificate
+use_version "$NEW"
+expect 0 "older version that runs as root" "$FERRYMAN" status
+stay_connected
+expect 0 "Waiting for macOS to release port 443" sudo "$FERRYMAN" install
+upgraded_cleanly
+uninstall
+
+step "Upgrade from 0.1.1, installed as a service, after a reboot"
+use_version "$OLD"
+sudo "$FERRYMAN" install
+sleep 2
+"$FERRYMAN" link --port 3000 --name e2e
+keep_certificate
+use_version "$NEW"
+# What a reboot does: the old service starts the new version, as root.
+sudo launchctl kickstart -k system/com.dd-ferryman
+for _ in $(seq 60); do "$FERRYMAN" status | grep -q "(v" && break; sleep 0.25; done
+is_running_as_me
+serves_the_app
+expect 0 "no hurry" "$FERRYMAN" status
+expect 1 "only root can stop it" "$FERRYMAN" stop
+expect 1 "sudo dd-ferryman install" "$FERRYMAN" install
+stay_connected
+expect 0 "dd-ferryman is running (v" sudo "$FERRYMAN" install
+upgraded_cleanly
+uninstall
+
+step "All good"

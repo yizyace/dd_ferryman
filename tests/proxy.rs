@@ -1,0 +1,225 @@
+//! Sends real HTTPS requests through the proxy to a small scripted app.
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use axum::body::Body;
+use dd_ferryman::proxy::ProxyState;
+use dd_ferryman::server;
+use dd_ferryman::tls::ca;
+use dd_ferryman::tls::resolver::CertResolver;
+use http_body_util::BodyExt;
+use hyper::body::Incoming;
+use hyper::{Request, Response};
+use hyper_util::rt::TokioIo;
+use rustls::pki_types::ServerName;
+use rustls::{ClientConfig, RootCertStore};
+use tempfile::TempDir;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::time::timeout;
+use tokio_rustls::TlsConnector;
+
+const PATIENCE: Duration = Duration::from_secs(2);
+
+struct Proxy {
+    addr: std::net::SocketAddr,
+    tls: TlsConnector,
+    apps: TempDir,
+}
+
+impl Proxy {
+    async fn start() -> Self {
+        let ca = ca::generate_ca().unwrap();
+        let mut roots = RootCertStore::empty();
+        roots.add(ca.cert.der().clone()).unwrap();
+        let client = ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+
+        let apps = TempDir::new().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(server::serve(
+            listener,
+            Arc::new(CertResolver::new(ca)),
+            ProxyState::new(apps.path().to_owned()),
+        ));
+
+        Self {
+            addr,
+            tls: TlsConnector::from(Arc::new(client)),
+            apps,
+        }
+    }
+
+    fn link(&self, name: &str, port: u16) {
+        std::fs::write(self.apps.path().join(name), port.to_string()).unwrap();
+    }
+
+    async fn send(&self, host: &str, request: Request<Body>) -> Response<Incoming> {
+        let tcp = TcpStream::connect(self.addr).await.unwrap();
+        let name = ServerName::try_from(host.to_owned()).unwrap();
+        let tls = self.tls.connect(name, tcp).await.unwrap();
+        let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
+            .await
+            .unwrap();
+        tokio::spawn(connection);
+        timeout(PATIENCE, sender.send_request(request))
+            .await
+            .expect("no response headers in time")
+            .unwrap()
+    }
+
+    async fn get(&self, host: &str) -> Response<Incoming> {
+        let request = Request::get("/").header("host", host);
+        self.send(host, request.body(Body::empty()).unwrap()).await
+    }
+}
+
+/// An app that reads one request, sends `reply`, then either hangs up or keeps
+/// the connection open as if it had more to say.
+async fn app(reply: &'static str, then_hang_up: bool) -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let _ = stream.read(&mut [0; 4096]).await.unwrap();
+        stream.write_all(reply.as_bytes()).await.unwrap();
+        if !then_hang_up {
+            std::future::pending::<()>().await;
+        }
+    });
+    port
+}
+
+#[tokio::test]
+async fn first_chunk_arrives_while_the_app_is_still_sending() {
+    let proxy = Proxy::start().await;
+    let reply = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\
+                 transfer-encoding: chunked\r\n\r\n6\r\nhello\n\r\n";
+    proxy.link("live", app(reply, false).await);
+
+    let mut response = proxy.get("live.test").await;
+
+    let first = timeout(PATIENCE, response.frame()).await;
+    let first = first.expect("the first chunk was held back").unwrap();
+    assert_eq!(first.unwrap().into_data().unwrap(), "hello\n");
+}
+
+#[tokio::test]
+async fn a_reply_cut_short_is_not_passed_off_as_complete() {
+    let proxy = Proxy::start().await;
+    let reply = "HTTP/1.1 200 OK\r\ncontent-length: 100\r\n\r\nhello\n";
+    proxy.link("flaky", app(reply, true).await);
+
+    let response = proxy.get("flaky.test").await;
+
+    let status = response.status();
+    let body = timeout(PATIENCE, response.collect()).await.unwrap();
+    assert!(
+        body.is_err(),
+        "the browser was told a broken reply was a complete {status}"
+    );
+}
+
+async fn text(response: Response<Incoming>) -> String {
+    let body = response.collect().await.unwrap().to_bytes();
+    String::from_utf8(body.to_vec()).unwrap()
+}
+
+/// People and agents who see these pages tend to restart dd-ferryman, so they
+/// have to say that it is fine and what to do instead.
+#[tokio::test]
+async fn an_app_that_is_down_is_not_blamed_on_dd_ferryman() {
+    let proxy = Proxy::start().await;
+    let unused = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = unused.local_addr().unwrap().port();
+    drop(unused);
+    proxy.link("asleep", port);
+
+    let response = proxy.get("asleep.test").await;
+
+    assert_eq!(response.status(), 502);
+    let page = text(response).await;
+    assert!(page.contains("dd-ferryman is running"), "{page}");
+    assert!(page.contains(&format!("127.0.0.1:{port}")), "{page}");
+    assert!(page.contains("Start the app"), "{page}");
+}
+
+#[tokio::test]
+async fn an_app_that_hangs_up_is_told_apart_from_one_that_is_down() {
+    let proxy = Proxy::start().await;
+    proxy.link("crashy", app("", true).await);
+
+    let response = proxy.get("crashy.test").await;
+
+    assert_eq!(response.status(), 502);
+    let page = text(response).await;
+    assert!(page.contains("closed the connection"), "{page}");
+}
+
+/// Before a program may read a folder such as Documents, macOS asks the user.
+/// Until someone answers, reading from there hangs.
+#[tokio::test]
+async fn a_port_that_takes_long_to_read_does_not_hold_up_other_apps() {
+    let proxy = Proxy::start().await;
+    let reply = "HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok";
+    proxy.link("quick", app(reply, true).await);
+    // Reading from a pipe takes until somebody writes to it.
+    let pipe = proxy.apps.path().join("stuck");
+    let mkfifo = std::process::Command::new("mkfifo").arg(&pipe).status();
+    assert!(mkfifo.unwrap().success());
+    let began = Instant::now();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(1500));
+        std::fs::write(pipe, "not a port").unwrap();
+    });
+
+    let (stuck, quick) = tokio::join!(proxy.get("stuck.test"), async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        (proxy.get("quick.test").await.status(), began.elapsed())
+    });
+
+    assert_eq!(quick.0, 200);
+    assert!(quick.1 < Duration::from_secs(1), "waited {:?}", quick.1);
+    assert_eq!(stuck.status(), 502);
+}
+
+/// Linking it again, as the page for unknown apps says, would not help.
+#[tokio::test]
+async fn a_linked_app_without_a_port_is_not_called_unknown() {
+    let proxy = Proxy::start().await;
+    let project = TempDir::new().unwrap();
+    std::os::unix::fs::symlink(project.path(), proxy.apps.path().join("vague")).unwrap();
+
+    for contents in [None, Some("three thousand")] {
+        if let Some(contents) = contents {
+            std::fs::write(project.path().join(".dd-ferryman"), contents).unwrap();
+        }
+
+        let response = proxy.get("vague.test").await;
+
+        assert_eq!(response.status(), 502);
+        let page = text(response).await;
+        assert!(page.contains("vague.test is linked"), "{page}");
+        assert!(page.contains("a file named .dd-ferryman"), "{page}");
+        // Phones on the same network can open this page as well.
+        assert!(!page.contains(project.path().to_str().unwrap()), "{page}");
+    }
+}
+
+#[tokio::test]
+async fn an_unknown_app_page_shows_how_to_link_it() {
+    let proxy = Proxy::start().await;
+
+    let response = proxy.get("ghost.test").await;
+
+    assert_eq!(response.status(), 404);
+    let page = text(response).await;
+    assert!(page.contains("dd-ferryman is running"), "{page}");
+    assert!(
+        page.contains("dd-ferryman link --name ghost --port"),
+        "{page}"
+    );
+}

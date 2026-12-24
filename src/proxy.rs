@@ -1,12 +1,13 @@
+use std::error::Error;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use axum::body::Body;
 use axum::extract::State;
 use axum::http::{HeaderValue, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
-use http_body_util::BodyExt;
 use hyper::Request;
-use hyper_util::client::legacy::Client;
+use hyper_util::client::legacy::{self, Client};
 use hyper_util::rt::TokioExecutor;
 use tracing::{debug, warn};
 
@@ -15,7 +16,7 @@ pub const PORT_FILENAME: &str = ".dd-ferryman";
 #[derive(Clone)]
 pub struct ProxyState {
     apps_dir: PathBuf,
-    client: Client<hyper_util::client::legacy::connect::HttpConnector, Body>,
+    client: Client<legacy::connect::HttpConnector, Body>,
 }
 
 impl ProxyState {
@@ -27,7 +28,17 @@ impl ProxyState {
 
 fn extract_app_name(host: &str) -> Option<&str> {
     let host = host.split(':').next().unwrap_or(host);
+    // It becomes a file name, which must not lead anywhere else.
     host.strip_suffix(".test")
+        .filter(|name| !name.contains('/'))
+}
+
+/// Why there is no port to send a request to.
+#[derive(Debug, PartialEq, Eq)]
+enum NoPort {
+    NotLinked,
+    /// Linked, but this file is missing or does not hold a port number.
+    In(PathBuf),
 }
 
 fn read_port(path: &Path) -> Option<u16> {
@@ -35,26 +46,20 @@ fn read_port(path: &Path) -> Option<u16> {
     contents.trim().parse().ok()
 }
 
-fn resolve_port(apps_dir: &Path, app_name: &str) -> Option<u16> {
+fn resolve_port(apps_dir: &Path, app_name: &str) -> Result<u16, NoPort> {
     let entry = apps_dir.join(app_name);
-    let meta = std::fs::symlink_metadata(&entry).ok()?;
-
-    if meta.is_symlink() {
-        let target = std::fs::read_link(&entry).ok()?;
-        let resolved = if target.is_absolute() {
-            target
-        } else {
-            apps_dir.join(&target)
-        };
-        let target_meta = std::fs::metadata(&resolved).ok()?;
-        if target_meta.is_dir() {
-            read_port(&resolved.join(PORT_FILENAME))
-        } else {
-            read_port(&resolved)
-        }
-    } else {
-        read_port(&entry)
+    if std::fs::symlink_metadata(&entry).is_err() {
+        return Err(NoPort::NotLinked);
     }
+    // Either holds the port itself, or links to a project or file that does.
+    let mut file = match std::fs::read_link(&entry) {
+        Ok(target) => apps_dir.join(target),
+        Err(_) => entry,
+    };
+    if file.is_dir() {
+        file.push(PORT_FILENAME);
+    }
+    read_port(&file).ok_or(NoPort::In(file))
 }
 
 #[allow(clippy::missing_panics_doc)]
@@ -71,13 +76,16 @@ pub async fn handler(State(state): State<ProxyState>, req: axum::extract::Reques
         return (StatusCode::NOT_FOUND, "no .test domain in Host header").into_response();
     };
 
-    let Some(port) = resolve_port(&state.apps_dir, &app_name) else {
-        warn!(%app_name, "no app registered");
-        return (
-            StatusCode::NOT_FOUND,
-            format!("no app registered for {app_name}.test"),
-        )
-            .into_response();
+    // Reading a file can take until someone allows it: macOS asks first when a
+    // project is in a folder such as Documents. That must not hold up others.
+    let (apps_dir, name) = (state.apps_dir, app_name.clone());
+    let port = tokio::task::spawn_blocking(move || resolve_port(&apps_dir, &name)).await;
+    let port = match port.expect("looking up a port does not panic") {
+        Ok(port) => port,
+        Err(reason) => {
+            warn!(%app_name, ?reason, "nowhere to send the request");
+            return no_port_page(&app_name, &reason);
+        }
     };
 
     debug!(%app_name, port, "proxying request");
@@ -98,19 +106,70 @@ pub async fn handler(State(state): State<ProxyState>, req: axum::extract::Reques
     let upstream_req = Request::from_parts(parts, body);
 
     match state.client.request(upstream_req).await {
-        Ok(resp) => {
-            let (parts, body) = resp.into_parts();
-            let body_bytes = body
-                .collect()
-                .await
-                .map_or_else(|_| bytes::Bytes::new(), http_body_util::Collected::to_bytes);
-            Response::from_parts(parts, Body::from(body_bytes))
-        }
+        Ok(response) => response.map(Body::new),
         Err(e) => {
             warn!(%app_name, port, error = %e, "upstream connection failed");
-            (StatusCode::BAD_GATEWAY, "upstream connection failed").into_response()
+            let page = app_failed_page(&app_name, port, &e);
+            (StatusCode::BAD_GATEWAY, page).into_response()
         }
     }
+}
+
+fn no_port_page(app_name: &str, reason: &NoPort) -> Response {
+    match reason {
+        NoPort::NotLinked => (
+            StatusCode::NOT_FOUND,
+            format!(
+                "dd-ferryman is running, but no app is linked as {app_name}.test.\n\
+                 Link it with: dd-ferryman link --name {app_name} --port <port>\n"
+            ),
+        ),
+        // Without the path, which is nobody's business on the local network.
+        NoPort::In(_) => (
+            StatusCode::BAD_GATEWAY,
+            format!(
+                "dd-ferryman is running and {app_name}.test is linked, but its port is not set.\n\
+                 The linked folder needs a file named {PORT_FILENAME} with nothing but the port \
+                 number in it, and macOS has to let dd-ferryman read it.\n\
+                 See which folder that is with: ls -l ~/.dd-ferryman/apps/{app_name}\n"
+            ),
+        ),
+    }
+    .into_response()
+}
+
+/// Says that dd-ferryman is fine, because the usual reaction to a bare "502" is
+/// to restart the proxy instead of the app.
+fn app_failed_page(app_name: &str, port: u16, error: &legacy::Error) -> String {
+    let (problem, fix) = if is_forbidden(error) {
+        (
+            "it is not allowed to connect to",
+            "It was probably started in a sandbox. \
+             Run this in a normal terminal: dd-ferryman install",
+        )
+    } else if error.is_connect() {
+        (
+            "nothing is listening on",
+            "Start the app on that port. dd-ferryman itself does not need a restart.",
+        )
+    } else {
+        (
+            "the app closed the connection on",
+            "Check the app's own log. dd-ferryman itself does not need a restart.",
+        )
+    };
+    format!(
+        "dd-ferryman is running, but {problem} http://127.0.0.1:{port} for {app_name}.test.\n\
+         {fix}\n"
+    )
+}
+
+/// Whether macOS itself refused, which a daemon has to live with if the command
+/// that started it was confined.
+fn is_forbidden(error: &legacy::Error) -> bool {
+    std::iter::successors(error.source(), |&cause| cause.source())
+        .filter_map(|cause| cause.downcast_ref::<std::io::Error>())
+        .any(|cause| cause.kind() == ErrorKind::PermissionDenied)
 }
 
 #[cfg(test)]
@@ -138,23 +197,29 @@ mod tests {
     }
 
     #[test]
+    fn extract_app_name_rejects_paths() {
+        assert_eq!(extract_app_name("../ca/ca.crt.test"), None);
+    }
+
+    #[test]
     fn resolve_port_reads_file() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("myapp"), "3000\n").unwrap();
-        assert_eq!(resolve_port(dir.path(), "myapp"), Some(3000));
+        assert_eq!(resolve_port(dir.path(), "myapp"), Ok(3000));
     }
 
     #[test]
-    fn resolve_port_returns_none_for_missing_app() {
+    fn resolve_port_tells_a_missing_app_apart() {
         let dir = tempfile::tempdir().unwrap();
-        assert_eq!(resolve_port(dir.path(), "missing"), None);
+        assert_eq!(resolve_port(dir.path(), "missing"), Err(NoPort::NotLinked));
     }
 
     #[test]
-    fn resolve_port_returns_none_for_invalid_content() {
+    fn resolve_port_names_a_file_without_a_port() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("badapp"), "not-a-port").unwrap();
-        assert_eq!(resolve_port(dir.path(), "badapp"), None);
+        let file = dir.path().join("badapp");
+        assert_eq!(resolve_port(dir.path(), "badapp"), Err(NoPort::In(file)));
     }
 
     #[test]
@@ -168,11 +233,11 @@ mod tests {
         std::fs::create_dir(&apps).unwrap();
         std::os::unix::fs::symlink(&app_dir, apps.join("myapp")).unwrap();
 
-        assert_eq!(resolve_port(&apps, "myapp"), Some(4000));
+        assert_eq!(resolve_port(&apps, "myapp"), Ok(4000));
     }
 
     #[test]
-    fn resolve_port_returns_none_for_symlink_without_port_file() {
+    fn resolve_port_names_the_file_missing_from_a_linked_project() {
         let dir = tempfile::tempdir().unwrap();
         let app_dir = dir.path().join("my_project");
         std::fs::create_dir(&app_dir).unwrap();
@@ -181,17 +246,19 @@ mod tests {
         std::fs::create_dir(&apps).unwrap();
         std::os::unix::fs::symlink(&app_dir, apps.join("myapp")).unwrap();
 
-        assert_eq!(resolve_port(&apps, "myapp"), None);
+        let file = app_dir.join(PORT_FILENAME);
+        assert_eq!(resolve_port(&apps, "myapp"), Err(NoPort::In(file)));
     }
 
     #[test]
-    fn resolve_port_returns_none_for_broken_symlink() {
+    fn resolve_port_names_the_target_of_a_broken_link() {
         let dir = tempfile::tempdir().unwrap();
         let apps = dir.path().join("apps");
         std::fs::create_dir(&apps).unwrap();
         std::os::unix::fs::symlink("/nonexistent/path", apps.join("ghost")).unwrap();
 
-        assert_eq!(resolve_port(&apps, "ghost"), None);
+        let file = PathBuf::from("/nonexistent/path");
+        assert_eq!(resolve_port(&apps, "ghost"), Err(NoPort::In(file)));
     }
 
     #[test]
@@ -204,6 +271,6 @@ mod tests {
         std::fs::create_dir(&apps).unwrap();
         std::os::unix::fs::symlink(&port_file, apps.join("myapp")).unwrap();
 
-        assert_eq!(resolve_port(&apps, "myapp"), Some(5000));
+        assert_eq!(resolve_port(&apps, "myapp"), Ok(5000));
     }
 }

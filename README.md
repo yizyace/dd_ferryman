@@ -7,26 +7,61 @@ dd-ferryman runs two servers — a **DNS server** on UDP and an **HTTPS server**
 ## Installation
 
 ```bash
-brew tap yizyace/dd-ferryman
-brew install dd-ferryman
+brew install yizyace/dd-ferryman/dd-ferryman
 ```
+
+Use the full name, as shown here. It tells Homebrew that you trust this formula. Since version 6, Homebrew refuses formulae from other taps without that.
 
 ## Quick Start
 
 ```bash
-# Start both servers (DNS on UDP 127.0.0.1:9253, HTTPS on TCP 0.0.0.0:443)
-sudo dd-ferryman start
-
-# Check if servers are running
-sudo dd-ferryman status
-
-# Stop servers
-sudo dd-ferryman stop
+# Once per Mac: sets everything up and starts both servers
+sudo dd-ferryman install
 
 # Register your app
 dd-ferryman link --port 3000 --name myapp
 # Now visit https://myapp.test
 ```
+
+That was the only `sudo`. From now on dd-ferryman runs as you, starts when you log in, and restarts if it crashes.
+
+## Commands
+
+| Command | What it does |
+|---------|--------------|
+| `dd-ferryman status` | Says whether dd-ferryman is running, and what to do if it is not. Exits with 0 if it is running and with 1 if not. Changes nothing. |
+| `dd-ferryman start` | Makes sure it is running. Fine to call at any time, also from scripts and agents: it succeeds if dd-ferryman is already up, and never asks for a password. |
+| `dd-ferryman stop` | Stops it until you run `start` or log in again. |
+| `dd-ferryman install` | Restarts it with the version that is installed now. |
+| `sudo dd-ferryman uninstall` | Removes the service, the certificate authority, `/etc/resolver/test` and your linked apps. macOS asks for your password in a window before it stops trusting the certificate, which stays in the system keychain without any effect. Run this before `brew uninstall`. |
+
+To see the log live in your terminal, run `dd-ferryman stop` and then `dd-ferryman start --foreground`.
+
+### Upgrading
+
+```bash
+brew upgrade yizyace/dd-ferryman/dd-ferryman
+dd-ferryman install
+```
+
+**From 0.1.x**, run `sudo dd-ferryman install` this one time. It replaces the old daemon, which ran as root. Your certificate authority and linked apps stay as they are. If a browser is connected at that moment, it can take a minute, because macOS holds on to port 443 for that long.
+
+## Troubleshooting
+
+`dd-ferryman status` never needs `sudo`. Neither does anything else in this table, except the one-time setup.
+
+| You see | What it means | What to do |
+|---------|---------------|------------|
+| `dd-ferryman is not running` | It was stopped, or has not been started yet. | `dd-ferryman start` |
+| `still needs its one-time setup` | Something only root can set up is missing. | `sudo dd-ferryman install`, with someone there to type the password |
+| `an older version that runs as root` | 0.1.x is still running. It works, but may not come back after a restart of your Mac. | `sudo dd-ferryman install` before that |
+| `Cannot tell whether dd-ferryman is running: this shell is not allowed to use the network` | Your shell is in a sandbox. This says nothing about dd-ferryman. | Run the command outside the sandbox |
+| `Cannot tell whether dd-ferryman is running: another program, such as puma-dev, …` | That program has the DNS port. | Stop it, then `dd-ferryman start` |
+| A page saying that nothing is listening on your app's port | dd-ferryman works. Your app is not running. | Start your app |
+| A page saying that no app is linked | dd-ferryman works. It does not know this name. | `dd-ferryman link` |
+| A page saying that the port is not set | dd-ferryman works. The linked folder has no `.dd-ferryman` file, or no port number in it. Or macOS does not let dd-ferryman read it, because it is in Documents, Desktop or Downloads. | `echo 3000 > .dd-ferryman` in that folder. For a protected folder, use [port mode](#port-mode---port). |
+| A page saying that it is not allowed to connect | dd-ferryman was started from a sandbox, so it is confined as well. | `dd-ferryman install` in a normal terminal |
+| `Waiting for another dd-ferryman command to finish` | Commands that start or stop it take turns. If this takes longer than a minute or two, the other one is stuck. | Find it with `pgrep -fl dd-ferryman` |
 
 ## Registering Apps
 
@@ -60,31 +95,14 @@ dd-ferryman unlink myapp                  # removes myapp.test (works for both m
 
 **Which mode to pick?** Port mode is simpler — one command and you're done. Symlink mode is useful when the port lives in version control (the `.dd-ferryman` file), so every contributor gets the same setup after running `link` once and the port can change without re-linking.
 
-## Install vs Start
+## What `install` Sets Up
 
-dd-ferryman has two ways to run: **manual** (`start`/`stop`) and **installed** (`install`/`uninstall`).
+1. A local CA certificate in `~/.dd-ferryman/ca/`
+2. Trust for that CA in the macOS system keychain
+3. `/etc/resolver/test`, so `.test` domains resolve to `127.0.0.1`. If another tool put a file there, it is replaced, and `install` shows you what it said.
+4. A launchd service for your user, in `~/Library/LaunchAgents/com.dd-ferryman.plist`
 
-| | Manual | Installed |
-|---|--------|-----------|
-| **Start** | `sudo dd-ferryman start` | `sudo dd-ferryman install` |
-| **Stop** | `sudo dd-ferryman stop` | `sudo dd-ferryman uninstall` |
-| **Survives reboot** | No | Yes |
-| **Restarts on crash** | No | Yes |
-| **Mechanism** | Spawns a background process | Creates a macOS launchd service |
-
-**Manual mode** — `start` spawns a daemon process. `stop` sends it SIGTERM. If your machine reboots or the process crashes, dd-ferryman won't come back until you run `start` again.
-
-**Installed mode** — `install` creates a LaunchDaemon plist at `/Library/LaunchDaemons/com.dd-ferryman.plist` and loads it via `launchctl`. macOS will start dd-ferryman at boot (`RunAtLoad`) and restart it if it dies (`KeepAlive`). `uninstall` removes the plist and stops the service.
-
-Use `install` if you want dd-ferryman always available. Use `start`/`stop` for temporary sessions or debugging (pass `--foreground` to see logs in your terminal).
-
-## What Happens on First Run
-
-1. Generates a local CA certificate in `~/.dd-ferryman/ca/`
-2. Trusts the CA in the macOS system keychain
-3. Writes `/etc/resolver/test` so `.test` domains resolve to `127.0.0.1`
-
-Subsequent runs reuse the existing CA and resolver config.
+Only 2 and 3 need root. Running it again keeps what is already there.
 
 ## How It Works
 
@@ -92,7 +110,7 @@ Three pieces work together to make `anything.test` resolve, get a trusted certif
 
 ### 1. DNS server (UDP 127.0.0.1:9253) — redirect `.test` to localhost
 
-macOS has a built-in mechanism for per-domain DNS: any file in `/etc/resolver/` named after a TLD overrides how that TLD is resolved. The file `/etc/resolver/test` tells macOS "for any `.test` domain, ask the DNS server at `127.0.0.1:9253` instead of the default resolver." dd-ferryman runs that DNS server and answers every query with `127.0.0.1`. The result: `myapp.test`, `api.test`, any `*.test` address all point to your machine — no `/etc/hosts` editing, no `dnsmasq`.
+macOS has a built-in mechanism for per-domain DNS: any file in `/etc/resolver/` named after a TLD overrides how that TLD is resolved. The file `/etc/resolver/test` tells macOS "for any `.test` domain, ask the DNS server at `127.0.0.1:9253` instead of the default resolver." dd-ferryman runs that DNS server and answers with `127.0.0.1`. The result: `myapp.test`, `api.test`, any `*.test` address all point to your machine — no `/etc/hosts` editing, no `dnsmasq`.
 
 This is a UDP server because DNS uses UDP by default. It only listens on `127.0.0.1` (loopback) since it only needs to serve the local machine.
 
@@ -100,7 +118,7 @@ This is a UDP server because DNS uses UDP by default. It only listens on `127.0.
 
 This is a TCP server because HTTPS runs over TCP. It handles two jobs:
 
-**TLS termination.** On first run, dd-ferryman creates a local Certificate Authority (CA) and adds it to your macOS keychain. When a browser connects to `myapp.test:443`, dd-ferryman generates a certificate for `myapp.test` on the fly, signed by that CA. Because your system already trusts the CA, the browser trusts the certificate — no warnings, no self-signed cert hacks.
+**TLS termination.** During setup, dd-ferryman creates a local Certificate Authority (CA) and adds it to your macOS keychain. When a browser connects to `myapp.test:443`, dd-ferryman generates a certificate for `myapp.test` on the fly, signed by that CA. Because your system already trusts the CA, the browser trusts the certificate — no warnings, no self-signed cert hacks.
 
 **Reverse proxying.** The server reads the `Host` header from the incoming request (e.g. `myapp.test`), looks up `~/.dd-ferryman/apps/myapp` for a port number, and forwards the request to `http://127.0.0.1:<port>`. Your app just needs to listen on HTTP — dd-ferryman handles TLS termination.
 
@@ -139,29 +157,25 @@ All state lives in `~/.dd-ferryman/`:
 ├── apps/
 │   ├── myapp            # Port file (contains "3000")
 │   └── frontend -> /path/to/project  # Symlink to project dir
-├── ferryman.pid        # PID of the running daemon
 └── ferryman.log        # Daemon stdout/stderr (append-only)
 ```
 
 | Path | Purpose |
 |------|---------|
-| `ca/ca.crt` | Self-signed root CA certificate. Trusted in the macOS system keychain on first run. Used to sign per-domain leaf certificates at runtime. |
+| `ca/ca.crt` | Self-signed root CA certificate. Trusted in the macOS system keychain during setup. Used to sign per-domain leaf certificates at runtime. |
 | `ca/ca.key` | CA private key. Restricted to owner-only read/write (`0600`). Used to sign leaf certificates on the fly. |
 | `apps/<name>` | One file per app. The filename is the subdomain (e.g. `myapp` for `myapp.test`). Created by `dd-ferryman link` — either a plain text file containing a port number (port mode) or a symlink to a project directory (symlink mode). You can also create port files manually: `echo 3000 > ~/.dd-ferryman/apps/myapp`. |
-| `ferryman.pid` | Written on daemon start, removed on stop. Used to detect whether the daemon is already running. |
-| `ferryman.log` | Captured stdout/stderr from the background daemon process. Appended to across restarts. |
+| `ferryman.log` | Captured stdout/stderr from the background daemon. Appended to across restarts. |
 
-The `ca/` and `apps/` directories are created automatically on first run. The `ferryman.pid` and `ferryman.log` files are created when the daemon starts.
+The `ca/` and `apps/` directories are created during setup, and `ferryman.log` when the daemon starts.
 
 ## Why `sudo`?
 
-`dd-ferryman start` requires root because three operations need it:
+Only `install` on a new Mac and `uninstall` need it, because they change things that belong to the whole system: the certificates macOS trusts, and `/etc/resolver/`.
 
-- **Port 443** — binding to ports below 1024 requires root on macOS
-- **Keychain trust** — adding the local CA to the system keychain requires `security add-trusted-cert`, which needs root
-- **`/etc/resolver/test`** — writing to `/etc/resolver/` requires root
+Port 443 does not need it. macOS lets every user bind ports below 1024, as long as it is on all interfaces (`0.0.0.0`).
 
-After startup, the daemon continues running as root to keep the port 443 binding.
+Because the daemon runs as you, programs you run can read the CA's private key, `~/.dd-ferryman/ca/ca.key`. [mkcert](https://github.com/FiloSottile/mkcert) works the same way. Never share that file: with it, someone could impersonate any website to your Mac.
 
 ## Requirements
 

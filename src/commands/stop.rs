@@ -1,49 +1,20 @@
-use std::path::Path;
-use std::process::Command;
+use anyhow::Result;
 
-use anyhow::{Context, Result, bail};
-
-use super::PLIST_PATH;
-use crate::process;
+use crate::service::Service;
 
 pub fn run() -> Result<()> {
-    let Some(pid) = process::read_pid()? else {
+    let service = Service::current()?;
+    if !service.stop()? {
         println!("dd-ferryman is not running");
         return Ok(());
-    };
-
-    if !process::is_running(pid) {
-        process::remove_pid()?;
-        println!("dd-ferryman is not running (stale PID file removed)");
-        return Ok(());
     }
 
-    let status = Command::new("kill")
-        .args([&pid.to_string()])
-        .status()
-        .context("failed to send SIGTERM")?;
-
-    if !status.success() {
-        bail!("failed to stop dd-ferryman (PID: {pid})");
-    }
-
-    // Wait briefly for process to exit
-    for _ in 0..20 {
-        std::thread::sleep(std::time::Duration::from_millis(100));
-        if !process::is_running(pid) {
-            break;
-        }
-    }
-
-    process::remove_pid()?;
     println!("dd-ferryman stopped");
-
-    if Path::new(PLIST_PATH).exists() {
+    if service.is_installed() {
         println!(
-            "\nNote: launchd service is installed and will restart dd-ferryman.\n\
-             Run `sudo dd-ferryman uninstall` to disable automatic restarts."
+            "It starts again when you next log in, or now with: dd-ferryman start\n\
+             To remove it for good: sudo dd-ferryman uninstall"
         );
     }
-
     Ok(())
 }

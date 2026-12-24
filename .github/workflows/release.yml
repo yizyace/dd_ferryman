@@ -10,7 +10,9 @@ permissions:
 
 jobs:
   release:
-    runs-on: macos-latest
+    # Builds for both architectures either way, and GitHub often has no Apple
+    # silicon machine to spare. It plans to drop Intel in fall 2027.
+    runs-on: macos-26-intel
     steps:
       - uses: actions/checkout@v4
 
