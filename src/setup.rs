@@ -22,16 +22,24 @@ pub const NOT_A_JOB_FOR_SUDO: &str = "failed to start dd-ferryman. Using sudo wo
 /// Fails with the one command to run if setup is incomplete. Never prompts,
 /// because there may be nobody around to answer.
 pub fn require() -> Result<()> {
-    let missing = missing().context(NOT_A_JOB_FOR_SUDO)?;
-    if missing.is_empty() {
-        return Ok(());
+    match todo().context(NOT_A_JOB_FOR_SUDO)? {
+        Some(todo) => bail!(todo),
+        None => Ok(()),
     }
-    bail!(
+}
+
+/// What is left to set up, and how.
+pub fn todo() -> Result<Option<String>> {
+    let missing = missing()?;
+    if missing.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(format!(
         "dd-ferryman still needs its one-time setup:\n  - {}\n\
          Run this once: sudo dd-ferryman install\n\
          After that, nothing but uninstall needs sudo",
         missing.join("\n  - ")
-    )
+    )))
 }
 
 fn missing() -> Result<Vec<String>> {

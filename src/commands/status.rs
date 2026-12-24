@@ -78,9 +78,15 @@ fn report(
             "dd-ferryman is running, but it is an older version that runs as root\n\
              {FINISH_UPGRADE}\n"
         ),
-        Health::Stopped => "dd-ferryman is not running\n\
-             Start it with: dd-ferryman start (no sudo needed)\n"
-            .to_owned(),
+        Health::Stopped => {
+            // Not being allowed to look is something for `start` to explain.
+            let todo = setup::todo().ok().flatten();
+            let todo = todo.as_deref();
+            format!(
+                "dd-ferryman is not running\n{}\n",
+                todo.unwrap_or("Start it with: dd-ferryman start (no sudo needed)")
+            )
+        }
         Health::Unknown(reason) => {
             format!("Cannot tell whether dd-ferryman is running: {reason}\n")
         }

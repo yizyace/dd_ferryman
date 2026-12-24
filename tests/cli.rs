@@ -252,13 +252,30 @@ fn status_recognises_a_running_daemon_and_changes_nothing() {
 
 #[test]
 fn status_says_how_to_start_a_stopped_daemon_without_sudo() {
-    let output = Sandbox::new().run(&["status"]);
+    let output = Sandbox::installed().run(&["status"]);
 
     let text = stdout(&output);
     assert_eq!(output.status.code(), Some(1), "{text}");
     assert!(text.contains("not running"), "{text}");
     assert!(text.contains("dd-ferryman start"), "{text}");
     assert!(!text.contains("sudo dd-ferryman"), "{text}");
+}
+
+/// Promising that this needs no sudo would only lead to a second failure.
+#[test]
+fn status_does_not_send_anyone_to_a_start_that_must_fail() {
+    let sandbox = Sandbox::installed();
+    std::fs::write(sandbox.old_service(), "").unwrap();
+
+    for sandbox in [Sandbox::new(), sandbox] {
+        let output = sandbox.run(&["status"]);
+
+        let text = stdout(&output);
+        assert_eq!(output.status.code(), Some(1), "{text}");
+        assert!(text.contains("not running"), "{text}");
+        assert!(text.contains("sudo dd-ferryman install"), "{text}");
+        assert!(!text.contains("dd-ferryman start"), "{text}");
+    }
 }
 
 /// Agents often run commands in a sandbox without network access. That says
