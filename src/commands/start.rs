@@ -1,13 +1,12 @@
-use std::net::SocketAddr;
+use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use tracing::info;
 
+use crate::settings::{DNS_ADDR, HTTPS_ADDR, RESOLVER_PATH};
 use crate::{dns, paths, process, proxy, server, tls};
-
-use super::{DNS_ADDR, HTTPS_ADDR, RESOLVER_PATH};
 
 pub async fn run(foreground: bool) -> Result<()> {
     if let Some(pid) = process::read_pid()? {
@@ -43,8 +42,9 @@ pub(crate) fn first_run_setup() -> Result<()> {
         trust_ca(&cert_pem)?;
     }
 
-    if !std::path::Path::new(RESOLVER_PATH).exists() {
-        write_resolver_file()?;
+    let resolver_path = RESOLVER_PATH.get();
+    if !Path::new(&resolver_path).exists() {
+        write_resolver_file(&resolver_path)?;
     }
 
     Ok(())
@@ -108,21 +108,23 @@ fn trust_ca(cert_pem: &str) -> Result<()> {
     Ok(())
 }
 
-fn write_resolver_file() -> Result<()> {
-    info!("writing {RESOLVER_PATH}");
+fn write_resolver_file(path: &str) -> Result<()> {
+    info!("writing {path}");
 
-    if let Some(parent) = std::path::Path::new(RESOLVER_PATH).parent() {
+    if let Some(parent) = Path::new(path).parent() {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("failed to create {}", parent.display()))?;
     }
 
-    std::fs::write(RESOLVER_PATH, "nameserver 127.0.0.1\nport 9253\n")
-        .with_context(|| format!("failed to write {RESOLVER_PATH} (are you running with sudo?)"))?;
+    std::fs::write(path, "nameserver 127.0.0.1\nport 9253\n")
+        .with_context(|| format!("failed to write {path} (are you running with sudo?)"))?;
 
     Ok(())
 }
 
 async fn run_foreground() -> Result<()> {
+    paths::ensure_dirs()?;
+
     let pid = std::process::id();
     process::write_pid(pid)?;
 
@@ -144,12 +146,9 @@ async fn run_foreground() -> Result<()> {
     let cert_resolver = Arc::new(tls::resolver::CertResolver::new(ca));
     let proxy_state = proxy::ProxyState::new(paths::apps_dir()?);
 
-    let dns_addr: SocketAddr = DNS_ADDR.parse().context("invalid DNS address")?;
-    let https_addr: SocketAddr = HTTPS_ADDR.parse().context("invalid HTTPS address")?;
-
-    let dns_handle = tokio::spawn(dns::run_dns_server(dns_addr));
+    let dns_handle = tokio::spawn(dns::run_dns_server(DNS_ADDR.addr()?));
     let https_handle = tokio::spawn(server::run_https_server(
-        https_addr,
+        HTTPS_ADDR.addr()?,
         cert_resolver,
         proxy_state,
     ));

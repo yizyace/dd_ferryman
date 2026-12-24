@@ -3,7 +3,8 @@ use std::process::Command;
 
 use anyhow::Result;
 
-use super::{PLIST_PATH, RESOLVER_PATH};
+use super::PLIST_PATH;
+use crate::settings::RESOLVER_PATH;
 use crate::{paths, process};
 
 #[derive(Debug, PartialEq, Eq)]
@@ -55,7 +56,7 @@ pub fn run() -> Result<()> {
     let steps = detect_cleanup(
         Path::new(PLIST_PATH).exists(),
         running_pid,
-        Path::new(RESOLVER_PATH).exists(),
+        Path::new(&RESOLVER_PATH.get()).exists(),
         ca_cert_path.exists().then_some(ca_cert_path),
         data_dir.exists().then_some(data_dir),
     );
@@ -95,7 +96,7 @@ fn execute_step(step: &CleanupStep) {
             let _ = process::remove_pid();
         }
         CleanupStep::RemoveResolver => {
-            let _ = std::fs::remove_file(RESOLVER_PATH);
+            let _ = std::fs::remove_file(RESOLVER_PATH.get());
             println!("Removed domain 'test'");
         }
         CleanupStep::RemoveCaCert(path) => {

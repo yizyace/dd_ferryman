@@ -2,8 +2,9 @@ use std::path::Path;
 
 use anyhow::Result;
 
-use super::{DNS_ADDR, HTTPS_ADDR, PLIST_PATH, RESOLVER_PATH};
+use super::PLIST_PATH;
 use crate::process;
+use crate::settings::{DNS_ADDR, HTTPS_ADDR, RESOLVER_PATH};
 
 pub fn run() -> Result<()> {
     let Some(pid) = process::read_pid()? else {
@@ -12,7 +13,7 @@ pub fn run() -> Result<()> {
     };
 
     if process::is_running(pid) {
-        let resolver_exists = Path::new(RESOLVER_PATH).exists();
+        let resolver_exists = Path::new(&RESOLVER_PATH.get()).exists();
         let launchd_installed = Path::new(PLIST_PATH).exists();
         print!(
             "{}",
@@ -39,11 +40,12 @@ fn format_running(pid: u32, resolver_configured: bool, launchd_installed: bool) 
         "not installed"
     };
 
+    let (dns, https, resolver) = (DNS_ADDR.get(), HTTPS_ADDR.get(), RESOLVER_PATH.get());
     format!(
         "dd-ferryman is running (PID: {pid})\n  \
-         DNS:      {DNS_ADDR}\n  \
-         HTTPS:    {HTTPS_ADDR}\n  \
-         Resolver: {RESOLVER_PATH} ({resolver_status})\n  \
+         DNS:      {dns}\n  \
+         HTTPS:    {https}\n  \
+         Resolver: {resolver} ({resolver_status})\n  \
          Launchd:  {launchd_status}\n"
     )
 }

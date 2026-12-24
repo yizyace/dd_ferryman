@@ -5,4 +5,5 @@ pub mod paths;
 pub mod process;
 pub mod proxy;
 pub mod server;
+pub mod settings;
 pub mod tls;
