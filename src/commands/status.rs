@@ -1,4 +1,3 @@
-use std::path::Path;
 use std::process::ExitCode;
 
 use anyhow::Result;
@@ -30,7 +29,7 @@ pub fn run() -> Result<ExitCode> {
         StartedBy::Nobody
     };
 
-    let resolver_configured = Path::new(&RESOLVER_PATH.get()).exists();
+    let resolver_configured = setup::resolver_is_configured()?;
     print!("{}", report(&health, resolver_configured, &started_by)?);
 
     Ok(match health {
@@ -39,14 +38,18 @@ pub fn run() -> Result<ExitCode> {
     })
 }
 
-fn report(health: &Health, resolver_configured: bool, started_by: &StartedBy) -> Result<String> {
+fn report(
+    health: &Health,
+    resolver_configured: Option<bool>,
+    started_by: &StartedBy,
+) -> Result<String> {
     let text = match health {
         Health::Running { version, pid } => {
             let (dns, https, resolver) = (DNS_ADDR.get(), HTTPS_ADDR.get(), RESOLVER_PATH.get());
-            let resolver_status = if resolver_configured {
-                "configured"
-            } else {
-                "missing, restore it with: sudo dd-ferryman install"
+            let resolver_status = match resolver_configured {
+                Some(true) => "configured",
+                Some(false) => "does not point here, fix it with: sudo dd-ferryman install",
+                None => "cannot be read from here",
             };
             let service_status = match started_by {
                 StartedBy::Service => "starts at login",
@@ -98,7 +101,7 @@ mod tests {
 
     #[test]
     fn running_daemon_shows_where_it_listens() {
-        let text = report(&running(INSTALLED_VERSION), true, &StartedBy::Service).unwrap();
+        let text = report(&running(INSTALLED_VERSION), Some(true), &StartedBy::Service).unwrap();
 
         assert!(text.contains("PID 12345"), "{text}");
         assert!(text.contains("DNS:      127.0.0.1:9253"), "{text}");
@@ -110,15 +113,28 @@ mod tests {
     }
 
     #[test]
-    fn missing_resolver_is_pointed_out() {
-        let text = report(&running(INSTALLED_VERSION), false, &StartedBy::Service).unwrap();
+    fn a_resolver_file_that_does_not_work_is_pointed_out() {
+        let text = report(
+            &running(INSTALLED_VERSION),
+            Some(false),
+            &StartedBy::Service,
+        )
+        .unwrap();
 
-        assert!(text.contains("/etc/resolver/test (missing"), "{text}");
+        assert!(text.contains("/etc/resolver/test (does not"), "{text}");
+        assert!(text.contains("sudo dd-ferryman install"), "{text}");
+    }
+
+    #[test]
+    fn not_being_allowed_to_look_is_no_reason_for_sudo() {
+        let text = report(&running(INSTALLED_VERSION), None, &StartedBy::Service).unwrap();
+
+        assert!(!text.contains("sudo"), "{text}");
     }
 
     #[test]
     fn a_daemon_left_over_from_before_an_upgrade_is_pointed_out() {
-        let text = report(&running("0.0.9"), true, &StartedBy::Service).unwrap();
+        let text = report(&running("0.0.9"), Some(true), &StartedBy::Service).unwrap();
 
         assert!(text.contains("v0.0.9 is still running"), "{text}");
         assert!(text.contains("dd-ferryman install"), "{text}");
@@ -127,7 +143,7 @@ mod tests {
 
     #[test]
     fn a_root_daemon_from_an_older_version_counts_as_running() {
-        let text = report(&Health::Outdated, true, &StartedBy::Nobody).unwrap();
+        let text = report(&Health::Outdated, Some(true), &StartedBy::Nobody).unwrap();
 
         assert!(text.starts_with("dd-ferryman is running"), "{text}");
         assert!(text.contains("no hurry"), "{text}");

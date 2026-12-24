@@ -44,7 +44,8 @@ impl Sandbox {
         let mut sandbox = Self::new();
         // Running it once creates the certificate authority.
         drop(sandbox.start_daemon());
-        std::fs::write(sandbox.resolver(), "").unwrap();
+        let resolver = format!("nameserver 127.0.0.1\nport {}\n", sandbox.dns.port());
+        std::fs::write(sandbox.resolver(), resolver).unwrap();
         for name in names {
             let stubs = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/stubs");
             sandbox.path = format!("{stubs}/{name}:{}", sandbox.path);
@@ -435,6 +436,20 @@ fn start_wants_a_key_that_the_user_can_read() {
     let text = stderr(&output);
     assert_eq!(output.status.code(), Some(1), "{text}");
     assert!(text.contains("belongs to root"), "{text}");
+    assert!(text.contains("sudo dd-ferryman install"), "{text}");
+}
+
+/// Laravel Valet, for one, puts a file of the same name there.
+#[test]
+fn start_notices_that_lookups_go_to_another_dns_server() {
+    let sandbox = Sandbox::installed();
+    std::fs::write(sandbox.resolver(), "nameserver 127.0.0.1\n").unwrap();
+
+    let output = sandbox.run(&["start"]);
+
+    let text = stderr(&output);
+    assert_eq!(output.status.code(), Some(1), "{text}");
+    assert!(text.contains("does not point to dd-ferryman"), "{text}");
     assert!(text.contains("sudo dd-ferryman install"), "{text}");
 }
 

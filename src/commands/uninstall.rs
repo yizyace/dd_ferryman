@@ -35,7 +35,7 @@ pub fn run(user: User) -> Result<()> {
     for pid in process::listeners()? {
         cleanup.step("Stopped dd-ferryman", process::stop(pid));
     }
-    if resolver.exists() {
+    if setup::resolver_is_configured()? == Some(true) {
         let done = format!("Removed {}", resolver.display());
         cleanup.step(done, std::fs::remove_file(&resolver).map_err(Into::into));
     }

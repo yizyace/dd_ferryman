@@ -1,5 +1,7 @@
 //! One-time setup: the only part of dd-ferryman that needs root.
 
+use std::io::ErrorKind;
+use std::net::SocketAddr;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::process::Command;
@@ -8,7 +10,7 @@ use anyhow::{Context, Result, bail};
 
 use crate::health::{self, Health};
 use crate::privilege::User;
-use crate::settings::{OLD_SERVICE, RESOLVER_PATH};
+use crate::settings::{DNS_ADDR, OLD_SERVICE, RESOLVER_PATH};
 use crate::{paths, process, tls};
 
 const OLD_SERVICE_TARGET: &str = "system/com.dd-ferryman";
@@ -47,9 +49,9 @@ fn missing() -> Result<Vec<String>> {
     } else {
         missing.push("there is no certificate authority".to_owned());
     }
-    let resolver = RESOLVER_PATH.get();
-    if !Path::new(&resolver).exists() {
-        missing.push(format!("{resolver} does not exist"));
+    if resolver_is_configured()? == Some(false) {
+        let resolver = RESOLVER_PATH.get();
+        missing.push(format!("{resolver} does not point to dd-ferryman"));
     }
     if has_old_service() {
         missing.push("the old service, which runs as root, is still there".to_owned());
@@ -76,10 +78,8 @@ pub fn run_as_root(user: User) -> Result<()> {
         trust_ca(&cert)?;
     }
 
-    let resolver = RESOLVER_PATH.get();
-    if !Path::new(&resolver).exists() {
-        println!("Writing {resolver}");
-        write_resolver_file(&resolver)?;
+    if resolver_is_configured()? != Some(true) {
+        write_resolver_file()?;
     }
 
     // Nothing reads this any more, and a stale one is misleading.
@@ -161,20 +161,64 @@ pub fn distrust_ca(cert: &Path) -> Result<()> {
     Ok(())
 }
 
-fn write_resolver_file(path: &str) -> Result<()> {
-    if let Some(parent) = Path::new(path).parent() {
+/// Whether macOS sends lookups of `.test` names here. Other tools, such as
+/// Laravel Valet, use the same file for a DNS server of their own.
+///
+/// `None` means that this process is not allowed to look.
+pub fn resolver_is_configured() -> Result<Option<bool>> {
+    match std::fs::read_to_string(RESOLVER_PATH.get()) {
+        Ok(text) => Ok(Some(points_to(DNS_ADDR.addr()?, &text))),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(Some(false)),
+        Err(_) => Ok(None),
+    }
+}
+
+fn points_to(server: SocketAddr, resolver: &str) -> bool {
+    let has = |key: &str, value: &str| {
+        let mut lines = resolver.lines();
+        lines.any(|line| line.split_whitespace().take(2).eq([key, value]))
+    };
+    has("nameserver", &server.ip().to_string()) && has("port", &server.port().to_string())
+}
+
+fn write_resolver_file() -> Result<()> {
+    let path = RESOLVER_PATH.get();
+    println!("Writing {path}");
+    if let Some(parent) = Path::new(&path).parent() {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("failed to create {}", parent.display()))?;
     }
-    std::fs::write(path, "nameserver 127.0.0.1\nport 9253\n")
-        .with_context(|| format!("failed to write {path}"))
+    let server = DNS_ADDR.addr()?;
+    let text = format!("nameserver {}\nport {}\n", server.ip(), server.port());
+    std::fs::write(&path, text).with_context(|| format!("failed to write {path}"))
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
+    #[test]
+    fn only_a_resolver_file_with_our_address_counts() {
+        let ours = "127.0.0.1:9253".parse().unwrap();
+
+        for (resolver, expected) in [
+            ("nameserver 127.0.0.1\nport 9253\n", true),
+            (
+                "# by puma-dev\nport 9253\n nameserver\t127.0.0.1 # us\n",
+                true,
+            ),
+            ("nameserver 127.0.0.1\n", false),
+            ("nameserver 127.0.0.1\nport 53\n", false),
+            ("nameserver 192.168.1.1\nport 9253\n", false),
+            ("#nameserver 127.0.0.1\n#port 9253\n", false),
+            ("", false),
+        ] {
+            assert_eq!(points_to(ours, resolver), expected, "{resolver}");
+        }
+    }
+
     /// Same name as the CA that may well be trusted on this machine.
+    #[cfg(target_os = "macos")]
     #[test]
     fn a_new_ca_is_not_trusted_just_for_its_name() {
         let dir = tempfile::tempdir().unwrap();
