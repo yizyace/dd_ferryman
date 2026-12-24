@@ -4,6 +4,7 @@
 //! needs root: not starting, not stopping, not restarting after an upgrade.
 
 use std::fs::{File, OpenOptions, TryLockError};
+use std::io::ErrorKind;
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -89,10 +90,14 @@ impl Service {
     }
 
     /// Stops the service and forgets about it, so it stays off after a reboot.
-    pub fn remove(&self) -> Result<()> {
-        self.unload()?;
-        std::fs::remove_file(&self.plist)
-            .with_context(|| format!("failed to remove {}", self.plist.display()))
+    /// Returns whether there was one, be it only in the memory of launchd.
+    pub fn remove(&self) -> Result<bool> {
+        let was_loaded = self.unload()?;
+        match std::fs::remove_file(&self.plist) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(was_loaded),
+            Err(e) => Err(e).with_context(|| format!("failed to remove {}", self.plist.display())),
+        }
     }
 
     fn load(&self) -> Result<()> {

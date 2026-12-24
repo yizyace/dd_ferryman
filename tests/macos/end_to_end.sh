@@ -214,6 +214,7 @@ runs_as root
 stay_connected
 expect 0 "Waiting for macOS to release port 443" sudo "$FERRYMAN" install
 upgraded_cleanly
+rm "$AGENT" # launchd remembers it all the same.
 uninstall
 
 step "Upgrade from 0.1.1, installed as a service"

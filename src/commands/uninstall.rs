@@ -26,8 +26,9 @@ pub fn run(user: User) -> Result<()> {
 
     // From here on, a `start` would bring back what is already gone.
     let _turn = service::wait_for_turn()?;
-    if service.is_installed() {
-        cleanup.step("Removed the launchd service", service.remove());
+    match service.remove() {
+        Ok(false) => {} // There was none.
+        result => cleanup.step("Removed the launchd service", result.map(drop)),
     }
     if setup::has_old_service() {
         cleanup.step("Removed the old service", setup::remove_old_service());
