@@ -4,8 +4,10 @@
 //! the launchd label exist once per Mac, so every run overrides those as well.
 //! Nothing here can touch an installed dd-ferryman.
 
+use std::collections::BTreeSet;
 use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
-use std::process::{Child, Command, Stdio};
+use std::path::PathBuf;
+use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 use simple_dns::{CLASS, Name, Packet, QCLASS, QTYPE, Question, TYPE};
@@ -43,6 +45,26 @@ impl Sandbox {
             .env("DD_FERRYMAN_SERVICE_LABEL", label)
             .stdin(Stdio::null());
         command
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        self.command(args).output().unwrap()
+    }
+
+    /// Every file under the temporary HOME, to notice side effects.
+    fn files(&self) -> BTreeSet<PathBuf> {
+        let mut found = BTreeSet::new();
+        let mut pending = vec![self.home.path().to_owned()];
+        while let Some(dir) = pending.pop() {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    pending.push(path.clone());
+                }
+                found.insert(path);
+            }
+        }
+        found
     }
 
     fn start_daemon(&self) -> Daemon {
@@ -88,6 +110,10 @@ impl Drop for Daemon {
     }
 }
 
+fn stdout(output: &Output) -> String {
+    String::from_utf8(output.stdout.clone()).unwrap()
+}
+
 fn wait_until(what: &str, mut condition: impl FnMut() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(5);
     while !condition() {
@@ -102,4 +128,59 @@ fn daemon_listens_on_the_configured_addresses() {
     let _daemon = sandbox.start_daemon();
 
     assert!(TcpStream::connect(sandbox.https).is_ok());
+}
+
+/// `status` used to call a daemon owned by root dead and delete its PID file,
+/// so the next person to ask was told it was down as well.
+#[test]
+fn status_recognises_a_running_daemon_and_changes_nothing() {
+    let sandbox = Sandbox::new();
+    let daemon = sandbox.start_daemon();
+    let files = sandbox.files();
+
+    for _ in 0..2 {
+        let output = sandbox.run(&["status"]);
+
+        let text = stdout(&output);
+        assert_eq!(output.status.code(), Some(0), "{text}");
+        assert!(text.contains("dd-ferryman is running"), "{text}");
+        assert!(text.contains(env!("CARGO_PKG_VERSION")), "{text}");
+        assert!(text.contains(&daemon.0.id().to_string()), "{text}");
+    }
+    assert_eq!(sandbox.files(), files);
+}
+
+#[test]
+fn status_says_how_to_start_a_stopped_daemon_without_sudo() {
+    let output = Sandbox::new().run(&["status"]);
+
+    let text = stdout(&output);
+    assert_eq!(output.status.code(), Some(1), "{text}");
+    assert!(text.contains("not running"), "{text}");
+    assert!(text.contains("dd-ferryman start"), "{text}");
+    assert!(!text.contains("sudo dd-ferryman"), "{text}");
+}
+
+/// Agents often run commands in a sandbox without network access. That says
+/// nothing about the daemon, so it must not be reported as down.
+#[cfg(target_os = "macos")]
+#[test]
+fn status_admits_when_a_sandbox_keeps_it_from_looking() {
+    let sandbox = Sandbox::new();
+    let _daemon = sandbox.start_daemon();
+    let status = sandbox.command(&["status"]);
+
+    let output = Command::new("sandbox-exec")
+        .args(["-p", "(version 1)(allow default)(deny network*)"])
+        .arg(status.get_program())
+        .args(status.get_args())
+        .envs(status.get_envs().filter_map(|(k, v)| Some((k, v?))))
+        .output()
+        .unwrap();
+
+    let text = stdout(&output);
+    assert_eq!(output.status.code(), Some(1), "{text}");
+    assert!(text.contains("Cannot tell"), "{text}");
+    assert!(text.contains("sandbox"), "{text}");
+    assert!(!text.contains("not running"), "{text}");
 }

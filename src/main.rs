@@ -1,3 +1,5 @@
+use std::process::ExitCode;
+
 use anyhow::Result;
 use clap::Parser;
 
@@ -21,7 +23,7 @@ fn setup_logging(foreground: bool) {
 }
 
 #[tokio::main]
-async fn main() -> Result<()> {
+async fn main() -> Result<ExitCode> {
     let cli = Cli::parse();
 
     match cli.command {
@@ -33,10 +35,7 @@ async fn main() -> Result<()> {
             setup_logging(false);
             commands::stop::run()?;
         }
-        Commands::Status => {
-            setup_logging(false);
-            commands::status::run()?;
-        }
+        Commands::Status => return commands::status::run(),
         Commands::Install => {
             commands::install::run()?;
         }
@@ -51,5 +50,5 @@ async fn main() -> Result<()> {
         }
     }
 
-    Ok(())
+    Ok(ExitCode::SUCCESS)
 }
