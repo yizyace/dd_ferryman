@@ -348,6 +348,8 @@ fn start_works_without_launchd() {
     let text = stdout(&started);
     assert!(text.contains("plain background process"), "{text}");
     assert!(text.contains("dd-ferryman is running"), "{text}");
+    // launchctl itself recommends that, and agents would follow it.
+    assert!(!text.contains("as root"), "{text}");
     // Ready by the time `start` returns, not some time later.
     assert!(sandbox.resolves("probe.test"));
     assert!(TcpStream::connect(sandbox.https).is_ok());

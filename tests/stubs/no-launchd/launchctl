@@ -1,3 +1,5 @@
 #!/bin/sh
 # Stands in for launchd when the user has no login session, as over SSH.
+echo "Bootstrap failed: 5: Input/output error" >&2
+echo "Try re-running the command as root for richer errors." >&2
 exit 1

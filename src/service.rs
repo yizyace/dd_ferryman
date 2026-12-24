@@ -205,11 +205,10 @@ fn launchctl(args: &[&str]) -> Result<()> {
         .output()
         .context("failed to run launchctl")?;
     if !output.status.success() {
-        bail!(
-            "launchctl {} failed: {}",
-            args[0],
-            String::from_utf8_lossy(&output.stderr).trim()
-        );
+        // Without the second line, which recommends to try again as root.
+        let error = String::from_utf8_lossy(&output.stderr);
+        let error = error.lines().next().unwrap_or("no reason given");
+        bail!("launchctl {} failed: {error}", args[0]);
     }
     Ok(())
 }
