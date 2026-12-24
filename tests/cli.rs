@@ -5,9 +5,11 @@
 //! Nothing here can touch an installed dd-ferryman.
 
 use std::collections::BTreeSet;
-use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::io::Read;
+use std::net::{Ipv4Addr, SocketAddr, TcpStream, UdpSocket};
 use std::path::PathBuf;
 use std::process::{Child, Command, Output, Stdio};
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::time::{Duration, Instant};
 
 use simple_dns::{CLASS, Name, Packet, QCLASS, QTYPE, Question, TYPE};
@@ -21,12 +23,10 @@ struct Sandbox {
 
 impl Sandbox {
     fn new() -> Self {
-        let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
-        let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
         Self {
             home: TempDir::new().unwrap(),
-            dns: udp.local_addr().unwrap(),
-            https: tcp.local_addr().unwrap(),
+            dns: SocketAddr::from((Ipv4Addr::LOCALHOST, spare_port())),
+            https: SocketAddr::from((Ipv4Addr::LOCALHOST, spare_port())),
         }
     }
 
@@ -71,11 +71,14 @@ impl Sandbox {
         let child = self
             .command(&["start", "--foreground"])
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        let daemon = Daemon(child);
-        wait_until("the daemon answers DNS", || self.resolves("probe.test"));
+        let mut daemon = Daemon(child);
+        wait_until("the daemon answers DNS", || {
+            daemon.assert_still_running();
+            self.resolves("probe.test")
+        });
         daemon
     }
 
@@ -103,11 +106,32 @@ impl Sandbox {
 
 struct Daemon(Child);
 
+impl Daemon {
+    fn assert_still_running(&mut self) {
+        if let Some(status) = self.0.try_wait().unwrap() {
+            let mut error = String::new();
+            let stderr = self.0.stderr.as_mut().unwrap();
+            stderr.read_to_string(&mut error).unwrap();
+            panic!("the daemon ended with {status}: {error}");
+        }
+    }
+}
+
 impl Drop for Daemon {
     fn drop(&mut self) {
         let _ = self.0.kill();
         let _ = self.0.wait();
     }
+}
+
+/// Below the range from which systems hand out ports by themselves.
+///
+/// Opening the port to see whether it is free would take it: a process that
+/// another test starts at that moment inherits the socket and holds on to it.
+fn spare_port() -> u16 {
+    static NEXT: AtomicU16 = AtomicU16::new(0);
+    let first = 20_000 + u16::try_from(std::process::id() % 250).unwrap() * 40;
+    first + NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 fn stdout(output: &Output) -> String {
