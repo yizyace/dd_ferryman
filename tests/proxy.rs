@@ -122,3 +122,77 @@ async fn a_reply_cut_short_is_not_passed_off_as_complete() {
         "the browser was told a broken reply was a complete {status}"
     );
 }
+
+async fn text(response: Response<Incoming>) -> String {
+    let body = response.collect().await.unwrap().to_bytes();
+    String::from_utf8(body.to_vec()).unwrap()
+}
+
+/// People and agents who see these pages tend to restart dd-ferryman, so they
+/// have to say that it is fine and what to do instead.
+#[tokio::test]
+async fn an_app_that_is_down_is_not_blamed_on_dd_ferryman() {
+    let proxy = Proxy::start().await;
+    let unused = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = unused.local_addr().unwrap().port();
+    drop(unused);
+    proxy.link("asleep", port);
+
+    let response = proxy.get("asleep.test").await;
+
+    assert_eq!(response.status(), 502);
+    let page = text(response).await;
+    assert!(page.contains("dd-ferryman is running"), "{page}");
+    assert!(page.contains(&format!("127.0.0.1:{port}")), "{page}");
+    assert!(page.contains("Start the app"), "{page}");
+}
+
+#[tokio::test]
+async fn an_app_that_hangs_up_is_told_apart_from_one_that_is_down() {
+    let proxy = Proxy::start().await;
+    proxy.link("crashy", app("", true).await);
+
+    let response = proxy.get("crashy.test").await;
+
+    assert_eq!(response.status(), 502);
+    let page = text(response).await;
+    assert!(page.contains("closed the connection"), "{page}");
+}
+
+/// Linking it again, as the page for unknown apps says, would not help.
+#[tokio::test]
+async fn a_linked_app_without_a_port_is_not_called_unknown() {
+    let proxy = Proxy::start().await;
+    let project = TempDir::new().unwrap();
+    std::os::unix::fs::symlink(project.path(), proxy.apps.path().join("vague")).unwrap();
+
+    for contents in [None, Some("three thousand")] {
+        if let Some(contents) = contents {
+            std::fs::write(project.path().join(".dd-ferryman"), contents).unwrap();
+        }
+
+        let response = proxy.get("vague.test").await;
+
+        assert_eq!(response.status(), 502);
+        let page = text(response).await;
+        assert!(page.contains("vague.test is linked"), "{page}");
+        assert!(page.contains("a file named .dd-ferryman"), "{page}");
+        // Phones on the same network can open this page as well.
+        assert!(!page.contains(project.path().to_str().unwrap()), "{page}");
+    }
+}
+
+#[tokio::test]
+async fn an_unknown_app_page_shows_how_to_link_it() {
+    let proxy = Proxy::start().await;
+
+    let response = proxy.get("ghost.test").await;
+
+    assert_eq!(response.status(), 404);
+    let page = text(response).await;
+    assert!(page.contains("dd-ferryman is running"), "{page}");
+    assert!(
+        page.contains("dd-ferryman link --name ghost --port"),
+        "{page}"
+    );
+}
