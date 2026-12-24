@@ -25,7 +25,7 @@ pub fn run() -> Result<ExitCode> {
 pub async fn run_foreground() -> Result<()> {
     info!(pid = std::process::id(), "dd-ferryman starting");
 
-    let ca = tls::ca::load_or_create_ca()?;
+    let ca = tls::ca::load_ca()?;
     let cert_resolver = Arc::new(tls::resolver::CertResolver::new(ca));
     let proxy_state = proxy::ProxyState::new(paths::apps_dir()?);
 

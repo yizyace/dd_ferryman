@@ -68,7 +68,7 @@ pub fn run_as_root(user: User) -> Result<()> {
     paths::give_data_dir_to(user)?;
     if !tls::ca::ca_exists()? {
         println!("Creating a local certificate authority");
-        tls::ca::load_or_create_ca()?;
+        tls::ca::create_ca()?;
         paths::give_data_dir_to(user)?;
     }
 

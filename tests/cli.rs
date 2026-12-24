@@ -42,8 +42,11 @@ impl Sandbox {
     /// Uses the programs in `tests/stubs/<name>` instead of the real ones.
     fn installed_with_stubs(names: &[&str]) -> Self {
         let mut sandbox = Self::new();
-        // Running it once creates the certificate authority.
-        drop(sandbox.start_daemon());
+        let ca = dd_ferryman::tls::ca::generate_ca().unwrap();
+        let dir = sandbox.data().join("ca");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("ca.crt"), ca.cert.pem()).unwrap();
+        std::fs::write(dir.join("ca.key"), ca.key_pair.serialize_pem()).unwrap();
         let resolver = format!("nameserver 127.0.0.1\nport {}\n", sandbox.dns.port());
         std::fs::write(sandbox.resolver(), resolver).unwrap();
         for name in names {
@@ -207,7 +210,7 @@ fn wait_until(what: &str, mut condition: impl FnMut() -> bool) {
 
 #[test]
 fn daemon_listens_on_the_configured_addresses() {
-    let sandbox = Sandbox::new();
+    let sandbox = Sandbox::installed();
     let _daemon = sandbox.start_daemon();
 
     assert!(TcpStream::connect(sandbox.https).is_ok());
@@ -217,7 +220,7 @@ fn daemon_listens_on_the_configured_addresses() {
 /// so the next person to ask was told it was down as well.
 #[test]
 fn status_recognises_a_running_daemon_and_changes_nothing() {
-    let sandbox = Sandbox::new();
+    let sandbox = Sandbox::installed();
     let daemon = sandbox.start_daemon();
     let files = sandbox.files();
 
@@ -249,7 +252,7 @@ fn status_says_how_to_start_a_stopped_daemon_without_sudo() {
 #[cfg(target_os = "macos")]
 #[test]
 fn status_admits_when_a_sandbox_keeps_it_from_looking() {
-    let sandbox = Sandbox::new();
+    let sandbox = Sandbox::installed();
     let _daemon = sandbox.start_daemon();
 
     let output = sandbox.run_confined("(deny network*)", &["status"]);
@@ -268,7 +271,7 @@ fn stderr(output: &Output) -> String {
 /// Agents run `start` to be sure the daemon is up, so that has to succeed.
 #[test]
 fn start_succeeds_when_already_running() {
-    let sandbox = Sandbox::new();
+    let sandbox = Sandbox::installed();
     let daemon = sandbox.start_daemon();
 
     let output = sandbox.run(&["start"]);
@@ -294,7 +297,7 @@ fn start_without_setup_fails_at_once_and_names_the_one_command() {
 
 #[test]
 fn stop_ends_a_daemon_that_was_started_by_hand() {
-    let sandbox = Sandbox::new();
+    let sandbox = Sandbox::installed();
     let _daemon = sandbox.start_daemon();
 
     let output = sandbox.run(&["stop"]);
@@ -306,7 +309,7 @@ fn stop_ends_a_daemon_that_was_started_by_hand() {
 
 #[test]
 fn a_second_daemon_fails_clearly_and_leaves_the_first_alone() {
-    let sandbox = Sandbox::new();
+    let sandbox = Sandbox::installed();
     let daemon = sandbox.start_daemon();
 
     let output = sandbox.run(&["start", "--foreground"]);
@@ -437,6 +440,28 @@ fn start_wants_a_key_that_the_user_can_read() {
     assert_eq!(output.status.code(), Some(1), "{text}");
     assert!(text.contains("belongs to root"), "{text}");
     assert!(text.contains("sudo dd-ferryman install"), "{text}");
+}
+
+/// macOS would not trust it, while everything here would look fine.
+#[test]
+fn the_daemon_never_makes_up_a_certificate_authority() {
+    let sandbox = Sandbox::new();
+    let command = sandbox
+        .command(&["start", "--foreground"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn();
+    let mut daemon = Daemon(command.unwrap());
+
+    wait_until("the daemon gives up", || {
+        daemon.0.try_wait().unwrap().is_some()
+    });
+
+    let mut text = String::new();
+    let stderr = daemon.0.stderr.as_mut().unwrap();
+    stderr.read_to_string(&mut text).unwrap();
+    assert!(text.contains("sudo dd-ferryman install"), "{text}");
+    assert_eq!(sandbox.files(), BTreeSet::new(), "left something behind");
 }
 
 /// Laravel Valet, for one, puts a file of the same name there.

@@ -2,7 +2,7 @@ use std::fs;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, KeyPair, KeyUsagePurpose};
 
 use crate::paths;
@@ -41,16 +41,21 @@ pub fn generate_ca() -> Result<CaBundle> {
     Ok(CaBundle { cert, key_pair })
 }
 
-pub fn load_or_create_ca() -> Result<CaBundle> {
+/// Only for setup, which has macOS trust it as well.
+pub fn create_ca() -> Result<()> {
+    save_ca_to(&generate_ca()?, &paths::ca_dir()?)
+}
+
+pub fn load_ca() -> Result<CaBundle> {
     let dir = paths::ca_dir()?;
-    if ca_exists_in(&dir)? {
-        load_ca_from(&dir)
-    } else {
-        paths::ensure_dirs()?;
-        let bundle = generate_ca()?;
-        save_ca_to(&bundle, &dir)?;
-        Ok(bundle)
+    if !ca_exists_in(&dir)? {
+        bail!(
+            "there is no certificate authority in {}\n\
+             Create one with: sudo dd-ferryman install",
+            dir.display()
+        );
     }
+    load_ca_from(&dir)
 }
 
 /// Fails when it is not allowed to look, which must not be taken for a no.
@@ -92,17 +97,6 @@ fn load_ca_from(dir: &Path) -> Result<CaBundle> {
     let cert = params.self_signed(&key_pair)?;
 
     Ok(CaBundle { cert, key_pair })
-}
-
-#[cfg(test)]
-fn load_or_create_ca_in(dir: &Path) -> Result<CaBundle> {
-    if ca_exists_in(dir)? {
-        load_ca_from(dir)
-    } else {
-        let bundle = generate_ca()?;
-        save_ca_to(&bundle, dir)?;
-        Ok(bundle)
-    }
 }
 
 #[cfg(test)]
@@ -163,42 +157,6 @@ mod tests {
         let bundle = generate_ca().unwrap();
         save_ca_to(&bundle, dir.path()).unwrap();
         assert!(ca_exists_in(dir.path()).unwrap());
-    }
-
-    #[test]
-    fn partial_write_recovery() {
-        let dir = TempDir::new().unwrap();
-        // Simulate partial write: only cert file exists
-        let bundle = generate_ca().unwrap();
-        fs::write(dir.path().join("ca.crt"), bundle.cert.pem()).unwrap();
-        assert!(!ca_exists_in(dir.path()).unwrap());
-
-        let recovered = load_or_create_ca_in(dir.path()).unwrap();
-        assert!(ca_exists_in(dir.path()).unwrap());
-        let (cert, _key) = generate_leaf_cert("recovery.test", &recovered).unwrap();
-        assert!(cert.pem().contains("BEGIN CERTIFICATE"));
-    }
-
-    #[test]
-    fn load_or_create_first_run() {
-        let dir = TempDir::new().unwrap();
-        let bundle = load_or_create_ca_in(dir.path()).unwrap();
-        assert!(dir.path().join("ca.crt").exists());
-        assert!(dir.path().join("ca.key").exists());
-        let (cert, _key) = generate_leaf_cert("first-run.test", &bundle).unwrap();
-        assert!(cert.pem().contains("BEGIN CERTIFICATE"));
-    }
-
-    #[test]
-    fn load_or_create_subsequent_run() {
-        let dir = TempDir::new().unwrap();
-        load_or_create_ca_in(dir.path()).unwrap();
-        let key_bytes = fs::read(dir.path().join("ca.key")).unwrap();
-
-        // Second call should load from disk, not regenerate
-        load_or_create_ca_in(dir.path()).unwrap();
-        let key_bytes_after = fs::read(dir.path().join("ca.key")).unwrap();
-        assert_eq!(key_bytes, key_bytes_after);
     }
 
     #[test]
