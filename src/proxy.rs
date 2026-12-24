@@ -4,7 +4,6 @@ use axum::body::Body;
 use axum::extract::State;
 use axum::http::{HeaderValue, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
-use http_body_util::BodyExt;
 use hyper::Request;
 use hyper_util::client::legacy::Client;
 use hyper_util::rt::TokioExecutor;
@@ -98,14 +97,7 @@ pub async fn handler(State(state): State<ProxyState>, req: axum::extract::Reques
     let upstream_req = Request::from_parts(parts, body);
 
     match state.client.request(upstream_req).await {
-        Ok(resp) => {
-            let (parts, body) = resp.into_parts();
-            let body_bytes = body
-                .collect()
-                .await
-                .map_or_else(|_| bytes::Bytes::new(), http_body_util::Collected::to_bytes);
-            Response::from_parts(parts, Body::from(body_bytes))
-        }
+        Ok(response) => response.map(Body::new),
         Err(e) => {
             warn!(%app_name, port, error = %e, "upstream connection failed");
             (StatusCode::BAD_GATEWAY, "upstream connection failed").into_response()
