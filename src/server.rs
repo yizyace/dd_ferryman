@@ -1,7 +1,6 @@
-use std::net::SocketAddr;
 use std::sync::Arc;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use axum::Router;
 use axum::body::Body;
 use axum::routing::any;
@@ -16,8 +15,8 @@ use tracing::{debug, error, info};
 use crate::proxy::{self, ProxyState};
 use crate::tls::resolver::CertResolver;
 
-pub async fn run_https_server(
-    addr: SocketAddr,
+pub async fn serve(
+    listener: TcpListener,
     cert_resolver: Arc<CertResolver>,
     proxy_state: ProxyState,
 ) -> Result<()> {
@@ -31,11 +30,7 @@ pub async fn run_https_server(
         .fallback(any(proxy::handler))
         .with_state(proxy_state);
 
-    let listener = TcpListener::bind(addr)
-        .await
-        .with_context(|| format!("failed to bind HTTPS server to {addr}"))?;
-
-    info!(%addr, "HTTPS server listening");
+    info!(addr = %listener.local_addr()?, "HTTPS server listening");
 
     loop {
         let (stream, peer_addr) = match listener.accept().await {

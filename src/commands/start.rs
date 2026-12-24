@@ -3,6 +3,7 @@ use std::process::Command;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
+use tokio::net::{TcpListener, UdpSocket};
 use tracing::info;
 
 use crate::settings::{DNS_ADDR, HTTPS_ADDR, RESOLVER_PATH};
@@ -146,12 +147,19 @@ async fn run_foreground() -> Result<()> {
     let cert_resolver = Arc::new(tls::resolver::CertResolver::new(ca));
     let proxy_state = proxy::ProxyState::new(paths::apps_dir()?);
 
-    let dns_handle = tokio::spawn(dns::run_dns_server(DNS_ADDR.addr()?));
-    let https_handle = tokio::spawn(server::run_https_server(
-        HTTPS_ADDR.addr()?,
-        cert_resolver,
-        proxy_state,
-    ));
+    // Claim both ports before answering on either: a daemon that answers DNS
+    // is taken to be fully up.
+    let dns_addr = DNS_ADDR.addr()?;
+    let dns_socket = UdpSocket::bind(dns_addr)
+        .await
+        .with_context(|| format!("failed to bind DNS server to {dns_addr}"))?;
+    let https_addr = HTTPS_ADDR.addr()?;
+    let https_listener = TcpListener::bind(https_addr)
+        .await
+        .with_context(|| format!("failed to bind HTTPS server to {https_addr}"))?;
+
+    let dns_handle = tokio::spawn(dns::serve(dns_socket));
+    let https_handle = tokio::spawn(server::serve(https_listener, cert_resolver, proxy_state));
 
     tokio::select! {
         result = dns_handle => {

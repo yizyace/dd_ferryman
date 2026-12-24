@@ -1,5 +1,3 @@
-use std::net::SocketAddr;
-
 use anyhow::{Context, Result};
 use simple_dns::rdata::{A, RData, SOA};
 use simple_dns::{CLASS, Name, Packet, QTYPE, RCODE, ResourceRecord, TYPE};
@@ -9,12 +7,8 @@ use tracing::{debug, error, info};
 const TTL: u32 = 60;
 const LOCALHOST_IP: [u8; 4] = [127, 0, 0, 1];
 
-pub async fn run_dns_server(addr: SocketAddr) -> Result<()> {
-    let socket = UdpSocket::bind(addr)
-        .await
-        .with_context(|| format!("failed to bind DNS server to {addr}"))?;
-
-    info!(%addr, "DNS server listening");
+pub async fn serve(socket: UdpSocket) -> Result<()> {
+    info!(addr = %socket.local_addr()?, "DNS server listening");
 
     let mut buf = vec![0u8; 512];
 
