@@ -282,17 +282,20 @@ fn status_does_not_send_anyone_to_a_start_that_must_fail() {
 /// nothing about the daemon, so it must not be reported as down.
 #[cfg(target_os = "macos")]
 #[test]
-fn status_admits_when_a_sandbox_keeps_it_from_looking() {
+fn status_and_start_admit_when_a_sandbox_keeps_them_from_looking() {
     let sandbox = Sandbox::installed();
     let _daemon = sandbox.start_daemon();
 
-    let output = sandbox.run_confined("(deny network*)", &["status"]);
+    for command in ["status", "start"] {
+        let output = sandbox.run_confined("(deny network*)", &[command]);
 
-    let text = stdout(&output);
-    assert_eq!(output.status.code(), Some(1), "{text}");
-    assert!(text.contains("Cannot tell"), "{text}");
-    assert!(text.contains("sandbox"), "{text}");
-    assert!(!text.contains("not running"), "{text}");
+        let text = stdout(&output) + &stderr(&output);
+        assert_eq!(output.status.code(), Some(1), "{command}: {text}");
+        assert!(text.contains("Cannot tell"), "{command}: {text}");
+        assert!(text.contains("sandbox"), "{command}: {text}");
+        assert!(!text.contains("not running"), "{command}: {text}");
+        assert!(!text.contains("sudo"), "{command}: {text}");
+    }
 }
 
 fn stderr(output: &Output) -> String {
