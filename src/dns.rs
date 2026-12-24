@@ -1,8 +1,8 @@
 use std::net::SocketAddr;
 
 use anyhow::{Context, Result};
-use simple_dns::rdata::RData;
-use simple_dns::{CLASS, Packet, QTYPE, Question, ResourceRecord, TYPE};
+use simple_dns::rdata::{A, RData, SOA};
+use simple_dns::{CLASS, Name, Packet, QTYPE, RCODE, ResourceRecord, TYPE};
 use tokio::net::UdpSocket;
 use tracing::{debug, error, info};
 
@@ -46,29 +46,55 @@ fn handle_query(data: &[u8]) -> Result<Vec<u8>> {
 
     let mut response = Packet::new_reply(query.id());
 
-    for question in &query.questions {
-        let name_str = question.qname.to_string();
+    // macOS ignores a reply that does not repeat the question it asked, then
+    // waits five seconds before giving up. It asks for AAAA next to every A, so
+    // the question goes back even when there is nothing to answer it with.
+    response.questions.clone_from(&query.questions);
 
-        if is_test_domain(&name_str) && question.qtype == QTYPE::TYPE(TYPE::A) {
-            debug!(name = %name_str, "resolving .test domain");
-            response.questions.push(Question::new(
-                question.qname.clone(),
-                question.qtype,
-                question.qclass,
-                question.unicast_response,
-            ));
-            let rdata = RData::A(simple_dns::rdata::A {
+    let (ours, others): (Vec<_>, Vec<_>) = query
+        .questions
+        .iter()
+        .partition(|question| is_test_domain(&question.qname.to_string()));
+
+    for question in &ours {
+        if question.qtype == QTYPE::TYPE(TYPE::A) {
+            debug!(name = %question.qname, "resolving .test domain");
+            let rdata = RData::A(A {
                 address: u32::from_be_bytes(LOCALHOST_IP),
             });
-            let record = ResourceRecord::new(question.qname.clone(), CLASS::IN, TTL, rdata);
-            response.answers.push(record);
+            response.answers.push(ResourceRecord::new(
+                question.qname.clone(),
+                CLASS::IN,
+                TTL,
+                rdata,
+            ));
         }
     }
 
-    let bytes = response
+    if !others.is_empty() {
+        *response.rcode_mut() = RCODE::Refused;
+    } else if response.answers.is_empty() {
+        response.name_servers.push(no_data_record());
+    }
+
+    response
         .build_bytes_vec()
-        .context("failed to build DNS response")?;
-    Ok(bytes)
+        .context("failed to build DNS response")
+}
+
+/// The SOA record that turns an empty reply into "this name exists, but has no
+/// record of that type", which resolvers cache instead of asking again.
+fn no_data_record() -> ResourceRecord<'static> {
+    let rdata = RData::SOA(SOA {
+        mname: Name::new_unchecked("dd-ferryman.test"),
+        rname: Name::new_unchecked("hostmaster.dd-ferryman.test"),
+        serial: 1,
+        refresh: 3600,
+        retry: 600,
+        expire: 86400,
+        minimum: TTL,
+    });
+    ResourceRecord::new(Name::new_unchecked("test"), CLASS::IN, TTL, rdata)
 }
 
 #[allow(clippy::case_sensitive_file_extension_comparisons)]
@@ -79,25 +105,32 @@ fn is_test_domain(name: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use simple_dns::{Name, QCLASS};
-
     use super::*;
 
-    fn build_query(name: &str) -> Vec<u8> {
-        let mut packet = Packet::new_query(1234);
-        packet.questions.push(Question::new(
-            Name::new_unchecked(name),
-            QTYPE::TYPE(TYPE::A),
-            QCLASS::CLASS(CLASS::IN),
-            false,
-        ));
-        packet.build_bytes_vec().unwrap()
+    const A: u16 = 1;
+    const SOA: u16 = 6;
+    const MX: u16 = 15;
+    const TXT: u16 = 16;
+    const AAAA: u16 = 28;
+    const HTTPS: u16 = 65;
+
+    /// Builds the packet by hand so tests compare real wire bytes, which is
+    /// what macOS looks at, and can use types `simple_dns` may not know.
+    fn wire_query(name: &str, qtype: u16) -> Vec<u8> {
+        let mut packet = vec![0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
+        for label in name.split('.') {
+            packet.push(u8::try_from(label.len()).unwrap());
+            packet.extend_from_slice(label.as_bytes());
+        }
+        packet.push(0);
+        packet.extend_from_slice(&qtype.to_be_bytes());
+        packet.extend_from_slice(&1u16.to_be_bytes());
+        packet
     }
 
     #[test]
     fn resolves_test_domain() {
-        let query = build_query("hello.test");
-        let response_bytes = handle_query(&query).unwrap();
+        let response_bytes = handle_query(&wire_query("hello.test", A)).unwrap();
         let response = Packet::parse(&response_bytes).unwrap();
 
         assert_eq!(response.answers.len(), 1);
@@ -109,12 +142,53 @@ mod tests {
         }
     }
 
+    /// macOS ignores a reply that does not repeat its question and waits five
+    /// seconds for a better one, so this must hold for types we have no data for.
     #[test]
-    fn ignores_non_test_domain() {
-        let query = build_query("hello.com");
+    fn every_reply_repeats_the_question() {
+        for (label, qtype) in [
+            ("A", A),
+            ("SOA", SOA),
+            ("MX", MX),
+            ("TXT", TXT),
+            ("AAAA", AAAA),
+            ("HTTPS", HTTPS),
+        ] {
+            let query = wire_query("MyApp.test", qtype);
+            let response = handle_query(&query).unwrap();
+
+            assert_eq!(response[4..6], [0, 1], "{label}: question count");
+            assert_eq!(
+                response[12..query.len()],
+                query[12..],
+                "{label}: question section"
+            );
+        }
+    }
+
+    #[test]
+    fn lookups_without_data_say_so_explicitly() {
+        for (label, qtype) in [("AAAA", AAAA), ("HTTPS", HTTPS), ("MX", MX)] {
+            let response_bytes = handle_query(&wire_query("myapp.test", qtype)).unwrap();
+            let response = Packet::parse(&response_bytes).unwrap();
+
+            assert_eq!(response.rcode(), RCODE::NoError, "{label}");
+            assert_eq!(response.answers.len(), 0, "{label}");
+            assert_eq!(response.name_servers.len(), 1, "{label}");
+            let soa = &response.name_servers[0];
+            assert_eq!(soa.name.to_string(), "test", "{label}");
+            assert!(matches!(soa.rdata, RData::SOA(_)), "{label}: {soa:?}");
+        }
+    }
+
+    #[test]
+    fn refuses_other_domains() {
+        let query = wire_query("hello.com", A);
         let response_bytes = handle_query(&query).unwrap();
         let response = Packet::parse(&response_bytes).unwrap();
 
+        assert_eq!(response.rcode(), RCODE::Refused);
         assert_eq!(response.answers.len(), 0);
+        assert_eq!(response_bytes[12..query.len()], query[12..]);
     }
 }
