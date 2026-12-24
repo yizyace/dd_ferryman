@@ -7,9 +7,10 @@ dd-ferryman runs two servers — a **DNS server** on UDP and an **HTTPS server**
 ## Installation
 
 ```bash
-brew tap yizyace/dd-ferryman
-brew install dd-ferryman
+brew install yizyace/dd-ferryman/dd-ferryman
 ```
+
+Use the full name, as shown here. It tells Homebrew that you trust this formula. Since version 6, Homebrew refuses formulae from other taps without that.
 
 ## Quick Start
 
@@ -39,7 +40,7 @@ To see the log live in your terminal, run `dd-ferryman stop` and then `dd-ferrym
 ### Upgrading
 
 ```bash
-brew upgrade dd-ferryman
+brew upgrade yizyace/dd-ferryman/dd-ferryman
 dd-ferryman install
 ```
 
