@@ -19,5 +19,31 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - run: cargo fmt -- --check
-      - run: cargo clippy -- -D warnings
+      - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
+
+  macos:
+    strategy:
+      fail-fast: false
+      matrix:
+        # Both architectures, and two versions of macOS.
+        os: [macos-15, macos-26-intel]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - run: cargo clippy --all-targets -- -D warnings
+      # Includes the tests that register real launchd services.
+      - run: cargo test -- --include-ignored
+      - run: cargo build
+      - name: Set up, upgrade and remove dd-ferryman for real
+        # Would hang if macOS asked for a password, which it does not do here.
+        timeout-minutes: 8
+        run: tests/macos/end_to_end.sh target/debug/dd-ferryman
