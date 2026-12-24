@@ -18,39 +18,47 @@ pub struct Cli {
 
 #[derive(Subcommand)]
 pub enum Commands {
-    /// Start DNS and HTTPS servers in the background
-    #[command(long_about = "Start DNS and HTTPS servers in the background.\n\n\
-                      On first run, generates a local CA, trusts it in the macOS \
-                      keychain, and writes /etc/resolver/test. Subsequent runs \
-                      reuse the existing CA.\n\n\
-                      Requires sudo for port 443 and keychain/resolver setup.")]
+    /// Make sure the DNS and HTTPS servers are running
+    #[command(
+        long_about = "Make sure the DNS and HTTPS servers are running in the background.\n\n\
+                      Works without sudo and never asks for a password. Succeeds at once if \
+                      they are already running, and otherwise returns when they answer.\n\n\
+                      From then on they start when you log in and restart after a crash."
+    )]
     Start {
-        /// Run in foreground instead of daemonizing
+        /// Run in foreground, with the log in your terminal
         #[arg(long)]
         foreground: bool,
     },
     /// Stop the running servers and free all ports
     #[command(long_about = "Stop the running servers and free all ports.\n\n\
-                      Sends SIGTERM to the daemon and removes the PID file. \
-                      If dd-ferryman is not running, reports that and exits cleanly.")]
+                      Works without sudo. They stay off until you run `dd-ferryman start` \
+                      or log in again.")]
     Stop,
     /// Check if servers are running and healthy
     #[command(long_about = "Check if servers are running and healthy.\n\n\
-                      Reports the PID, listening ports, and whether the \
-                      macOS resolver is configured for .test domains.")]
+                      Works without sudo and changes nothing. Asks the servers themselves, \
+                      so the answer is never out of date.\n\n\
+                      Exits with 0 if they are running and with 1 if not.")]
     Status,
-    /// Install launchd service for automatic startup
-    #[command(long_about = "Install a launchd service so dd-ferryman starts \
-                      automatically at boot and restarts if it crashes.\n\n\
-                      Creates a LaunchDaemon plist, loads it via launchctl, \
-                      and runs first-time setup if needed.\n\n\
-                      Requires sudo.")]
+    /// Set up this Mac, or switch to a newly installed version
+    #[command(
+        long_about = "Set up this Mac, or switch to a newly installed version.\n\n\
+                      The first time, run it with sudo. It creates a local certificate \
+                      authority, has macOS trust it, and writes /etc/resolver/test. Then it \
+                      starts the servers as your own user, through a launchd service.\n\n\
+                      After an upgrade, run it again to restart the servers with the new \
+                      version. That does not need sudo, except when upgrading from 0.1."
+    )]
     Install,
-    /// Uninstall launchd service
-    #[command(long_about = "Uninstall the launchd service and stop dd-ferryman.\n\n\
-                      Removes the LaunchDaemon plist and unloads the service. \
-                      After uninstalling, dd-ferryman will no longer start \
-                      at boot or restart automatically.")]
+    /// Remove everything dd-ferryman has set up on this Mac
+    #[command(
+        long_about = "Remove everything dd-ferryman has set up on this Mac.\n\n\
+                      Stops the servers and removes the launchd service, /etc/resolver/test, \
+                      the trust in the certificate authority, and ~/.dd-ferryman with the \
+                      certificate authority and all linked apps.\n\n\
+                      Requires sudo."
+    )]
     Uninstall,
     /// Register an app for proxying on a .test domain
     #[command(long_about = "Register an app for proxying on a .test domain.\n\n\
@@ -101,88 +109,50 @@ mod tests {
         assert!(help.contains("unlink"));
     }
 
+    fn help_for(command: &str) -> String {
+        let mut cli = Cli::command();
+        let command = cli.find_subcommand_mut(command).unwrap();
+        command.render_long_help().to_string()
+    }
+
+    /// `start` used to say "Requires sudo". Agents read that, asked for a
+    /// password, and got stuck when nobody was around.
+    #[test]
+    fn everyday_commands_do_not_send_anyone_to_sudo() {
+        for command in ["start", "stop", "status"] {
+            let help = help_for(command);
+            assert!(help.contains("without sudo"), "{help}");
+            assert!(!help.to_lowercase().contains("requires sudo"), "{help}");
+        }
+    }
+
+    #[test]
+    fn status_help_explains_its_exit_code() {
+        assert!(help_for("status").contains("Exits with 0"));
+    }
+
+    #[test]
+    fn install_and_uninstall_help_say_when_to_use_sudo() {
+        assert!(help_for("install").contains("The first time, run it with sudo"));
+        assert!(help_for("uninstall").contains("Requires sudo"));
+    }
+
+    #[test]
+    fn uninstall_help_warns_that_links_are_deleted() {
+        assert!(help_for("uninstall").contains("all linked apps"));
+    }
+
     #[test]
     fn start_help_mentions_background() {
-        let mut buf = Vec::new();
-        Cli::command()
-            .find_subcommand("start")
-            .unwrap()
-            .clone()
-            .write_long_help(&mut buf)
-            .unwrap();
-        let help = String::from_utf8(buf).unwrap();
+        let help = help_for("start");
 
         assert!(help.contains("background"));
         assert!(help.contains("--foreground"));
     }
 
     #[test]
-    fn stop_help_mentions_ports() {
-        let mut buf = Vec::new();
-        Cli::command()
-            .find_subcommand("stop")
-            .unwrap()
-            .clone()
-            .write_long_help(&mut buf)
-            .unwrap();
-        let help = String::from_utf8(buf).unwrap();
-
-        assert!(help.contains("free all ports"));
-    }
-
-    #[test]
-    fn status_help_mentions_healthy() {
-        let mut buf = Vec::new();
-        Cli::command()
-            .find_subcommand("status")
-            .unwrap()
-            .clone()
-            .write_long_help(&mut buf)
-            .unwrap();
-        let help = String::from_utf8(buf).unwrap();
-
-        assert!(help.contains("running and healthy"));
-    }
-
-    #[test]
-    fn install_help_mentions_launchd() {
-        let mut buf = Vec::new();
-        Cli::command()
-            .find_subcommand("install")
-            .unwrap()
-            .clone()
-            .write_long_help(&mut buf)
-            .unwrap();
-        let help = String::from_utf8(buf).unwrap();
-
-        assert!(help.contains("launchd"));
-        assert!(help.contains("boot"));
-    }
-
-    #[test]
-    fn uninstall_help_mentions_launchd() {
-        let mut buf = Vec::new();
-        Cli::command()
-            .find_subcommand("uninstall")
-            .unwrap()
-            .clone()
-            .write_long_help(&mut buf)
-            .unwrap();
-        let help = String::from_utf8(buf).unwrap();
-
-        assert!(help.contains("launchd"));
-    }
-
-    #[test]
     fn link_help_mentions_symlink() {
-        let mut buf = Vec::new();
-        Cli::command()
-            .find_subcommand("link")
-            .unwrap()
-            .clone()
-            .write_long_help(&mut buf)
-            .unwrap();
-        let help = String::from_utf8(buf).unwrap();
+        let help = help_for("link");
 
         assert!(help.contains("symlink"));
         assert!(help.contains("--port"));
@@ -191,15 +161,6 @@ mod tests {
 
     #[test]
     fn unlink_help_mentions_remove() {
-        let mut buf = Vec::new();
-        Cli::command()
-            .find_subcommand("unlink")
-            .unwrap()
-            .clone()
-            .write_long_help(&mut buf)
-            .unwrap();
-        let help = String::from_utf8(buf).unwrap();
-
-        assert!(help.contains("Remove"));
+        assert!(help_for("unlink").contains("Remove"));
     }
 }
