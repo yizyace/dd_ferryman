@@ -520,6 +520,24 @@ fn start_notices_that_lookups_go_to_another_dns_server() {
     assert!(text.contains("sudo dd-ferryman install"), "{text}");
 }
 
+/// Otherwise it looks stuck, and nobody knows on what.
+#[test]
+fn a_command_that_waits_for_another_one_says_so() {
+    let sandbox = Sandbox::installed();
+    let turn = File::open(sandbox.data()).unwrap();
+    turn.lock().unwrap();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(2));
+        drop(turn);
+    });
+
+    let output = sandbox.run(&["start"]);
+
+    assert!(output.status.success(), "{}", stderr(&output));
+    let text = stdout(&output);
+    assert!(text.contains("Waiting for another dd-ferryman"), "{text}");
+}
+
 /// While it waited, `uninstall` may have removed everything.
 #[test]
 fn start_looks_at_the_setup_after_waiting_its_turn() {

@@ -3,7 +3,7 @@
 //! macOS lets ordinary users bind port 443 on `0.0.0.0`, so nothing about this
 //! needs root: not starting, not stopping, not restarting after an upgrade.
 
-use std::fs::{File, OpenOptions};
+use std::fs::{File, OpenOptions, TryLockError};
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -225,9 +225,34 @@ pub fn wait_for_turn() -> Result<Option<File>> {
     let Ok(turn) = File::open(paths::data_dir()?) else {
         return Ok(None);
     };
-    turn.lock()
-        .context("failed to wait for another dd-ferryman command")?;
+    lock(&turn, Duration::from_secs(120))?;
     Ok(Some(turn))
+}
+
+/// Does not wait forever, because the other command may never finish. Somebody
+/// may have suspended it.
+fn lock(turn: &File, patience: Duration) -> Result<()> {
+    let began = Instant::now();
+    let mut silent = true;
+    loop {
+        match turn.try_lock() {
+            Ok(()) => return Ok(()),
+            Err(TryLockError::WouldBlock) if began.elapsed() < patience => {
+                if silent && began.elapsed() > Duration::from_secs(1) {
+                    println!("Waiting for another dd-ferryman command to finish");
+                    silent = false;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(TryLockError::WouldBlock) => bail!(
+                "another dd-ferryman command is still busy after {patience:?}\n\
+                 Find it with: pgrep -fl dd-ferryman"
+            ),
+            Err(TryLockError::Error(e)) => {
+                return Err(e).context("failed to wait for another dd-ferryman command");
+            }
+        }
+    }
 }
 
 fn detach() -> Result<()> {
@@ -296,6 +321,21 @@ fn wait_until_running(log: &NewLogLines) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Somebody may have suspended it with Ctrl-Z.
+    #[test]
+    fn waiting_for_another_command_ends_at_some_point() {
+        let dir = tempfile::tempdir().unwrap();
+        let other = File::open(dir.path()).unwrap();
+        let this = File::open(dir.path()).unwrap();
+        other.lock().unwrap();
+
+        let error = lock(&this, Duration::from_millis(100)).unwrap_err();
+        assert!(error.to_string().contains("another dd-ferryman command"));
+
+        drop(other);
+        assert!(lock(&this, Duration::from_millis(100)).is_ok());
+    }
 
     fn sample() -> String {
         let environment = [("HOME", "/Users/R&D <test>".to_owned())];

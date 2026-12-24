@@ -60,6 +60,7 @@ dd-ferryman install
 | A page saying that no app is linked | dd-ferryman works. It does not know this name. | `dd-ferryman link` |
 | A page saying that the port is not set | dd-ferryman works. The linked folder has no `.dd-ferryman` file, or no port number in it. Or macOS does not let dd-ferryman read it, because it is in Documents, Desktop or Downloads. | `echo 3000 > .dd-ferryman` in that folder. For a protected folder, use [port mode](#port-mode---port). |
 | A page saying that it is not allowed to connect | dd-ferryman was started from a sandbox, so it is confined as well. | `dd-ferryman install` in a normal terminal |
+| `Waiting for another dd-ferryman command to finish` | Commands that start or stop it take turns. If this takes longer than a minute or two, the other one is stuck. | Find it with `pgrep -fl dd-ferryman` |
 
 ## Registering Apps
 
