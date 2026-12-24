@@ -1,6 +1,7 @@
 pub mod cli;
 pub mod commands;
 pub mod dns;
+pub mod health;
 pub mod paths;
 pub mod process;
 pub mod proxy;

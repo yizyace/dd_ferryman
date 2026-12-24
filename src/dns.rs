@@ -1,11 +1,14 @@
 use anyhow::{Context, Result};
-use simple_dns::rdata::{A, RData, SOA};
+use simple_dns::rdata::{A, RData, SOA, TXT};
 use simple_dns::{CLASS, Name, Packet, QTYPE, RCODE, ResourceRecord, TYPE};
 use tokio::net::UdpSocket;
 use tracing::{debug, error, info};
 
 const TTL: u32 = 60;
 const LOCALHOST_IP: [u8; 4] = [127, 0, 0, 1];
+
+/// Its TXT record carries the version and PID of the running daemon.
+pub const IDENTITY_NAME: &str = "dd-ferryman.test";
 
 pub async fn serve(socket: UdpSocket) -> Result<()> {
     info!(addr = %socket.local_addr()?, "DNS server listening");
@@ -35,7 +38,7 @@ pub async fn serve(socket: UdpSocket) -> Result<()> {
     }
 }
 
-fn handle_query(data: &[u8]) -> Result<Vec<u8>> {
+pub(crate) fn handle_query(data: &[u8]) -> Result<Vec<u8>> {
     let query = Packet::parse(data).context("failed to parse DNS query")?;
 
     let mut response = Packet::new_reply(query.id());
@@ -45,35 +48,41 @@ fn handle_query(data: &[u8]) -> Result<Vec<u8>> {
     // the question goes back even when there is nothing to answer it with.
     response.questions.clone_from(&query.questions);
 
-    let (ours, others): (Vec<_>, Vec<_>) = query
-        .questions
-        .iter()
-        .partition(|question| is_test_domain(&question.qname.to_string()));
-
-    for question in &ours {
-        if question.qtype == QTYPE::TYPE(TYPE::A) {
-            debug!(name = %question.qname, "resolving .test domain");
-            let rdata = RData::A(A {
-                address: u32::from_be_bytes(LOCALHOST_IP),
-            });
-            response.answers.push(ResourceRecord::new(
-                question.qname.clone(),
-                CLASS::IN,
-                TTL,
-                rdata,
-            ));
+    for question in &query.questions {
+        let name = question.qname.to_string();
+        if !is_test_domain(&name) {
+            *response.rcode_mut() = RCODE::Refused;
+            continue;
         }
+        let rdata = match question.qtype {
+            QTYPE::TYPE(TYPE::A) => RData::A(A {
+                address: u32::from_be_bytes(LOCALHOST_IP),
+            }),
+            QTYPE::TYPE(TYPE::TXT) if name.eq_ignore_ascii_case(IDENTITY_NAME) => {
+                RData::TXT(identity()?)
+            }
+            _ => continue,
+        };
+        debug!(%name, "answering");
+        let owner = question.qname.clone();
+        let record = ResourceRecord::new(owner, CLASS::IN, TTL, rdata);
+        response.answers.push(record);
     }
 
-    if !others.is_empty() {
-        *response.rcode_mut() = RCODE::Refused;
-    } else if response.answers.is_empty() {
+    if response.answers.is_empty() && response.rcode() == RCODE::NoError {
         response.name_servers.push(no_data_record());
     }
 
     response
         .build_bytes_vec()
         .context("failed to build DNS response")
+}
+
+fn identity() -> Result<TXT<'static>> {
+    let version = concat!("version=", env!("CARGO_PKG_VERSION"));
+    let pid = format!("pid={}", std::process::id());
+    let txt = TXT::new().with_string(version)?.with_string(&pid)?;
+    Ok(txt.into_owned())
 }
 
 /// The SOA record that turns an empty reply into "this name exists, but has no
@@ -184,5 +193,32 @@ mod tests {
         assert_eq!(response.rcode(), RCODE::Refused);
         assert_eq!(response.answers.len(), 0);
         assert_eq!(response_bytes[12..query.len()], query[12..]);
+    }
+
+    #[test]
+    fn identifies_the_running_daemon() {
+        let response_bytes = handle_query(&wire_query(IDENTITY_NAME, TXT)).unwrap();
+        let response = Packet::parse(&response_bytes).unwrap();
+
+        let RData::TXT(txt) = &response.answers[0].rdata else {
+            panic!("expected TXT, got {:?}", response.answers[0]);
+        };
+        let attributes = txt.attributes();
+        assert_eq!(
+            attributes["version"].as_deref(),
+            Some(env!("CARGO_PKG_VERSION"))
+        );
+        assert_eq!(
+            attributes["pid"].as_deref(),
+            Some(std::process::id().to_string().as_str())
+        );
+    }
+
+    #[test]
+    fn only_identifies_itself_under_its_own_name() {
+        let response_bytes = handle_query(&wire_query("myapp.test", TXT)).unwrap();
+        let response = Packet::parse(&response_bytes).unwrap();
+
+        assert_eq!(response.answers.len(), 0);
     }
 }
