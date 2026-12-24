@@ -106,6 +106,20 @@ impl Sandbox {
             .unwrap()
     }
 
+    /// The page a browser would show.
+    #[cfg(target_os = "macos")]
+    fn visit(&self, name: &str) -> String {
+        let port = self.https.port();
+        let output = Command::new("curl")
+            .args(["--silent", "--show-error", "--insecure", "--max-time", "10"])
+            .args(["--resolve", &format!("{name}:{port}:127.0.0.1")])
+            .arg(format!("https://{name}:{port}/"))
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", stderr(&output));
+        stdout(&output)
+    }
+
     /// Every file under the temporary HOME, to notice side effects.
     fn files(&self) -> BTreeSet<PathBuf> {
         let mut found = BTreeSet::new();
@@ -347,6 +361,8 @@ fn start_works_without_launchd() {
     assert!(started.status.success(), "{}", stderr(&started));
     let text = stdout(&started);
     assert!(text.contains("plain background process"), "{text}");
+    // From a sandbox, that process would be confined as well.
+    assert!(text.contains("dd-ferryman install"), "{text}");
     assert!(text.contains("dd-ferryman is running"), "{text}");
     // launchctl itself recommends that, and agents would follow it.
     assert!(!text.contains("as root"), "{text}");
@@ -403,6 +419,30 @@ fn start_works_where_the_keychain_and_launchd_are_out_of_reach() {
 
     assert!(output.status.success(), "{}", stderr(&output));
     assert!(sandbox.resolves("probe.test"));
+}
+
+/// The app may well be running. Blaming it would send people the wrong way.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_daemon_confined_by_a_sandbox_does_not_blame_the_app() {
+    let sandbox = Sandbox::installed();
+    let app = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = app.local_addr().unwrap().port().to_string();
+    assert!(
+        sandbox
+            .run(&["link", "--name", "myapp", "--port", &port])
+            .status
+            .success()
+    );
+    let rule = format!("(deny network-outbound (remote ip \"localhost:{port}\"))");
+    let started = sandbox.run_confined(&rule, &["start"]);
+    assert!(started.status.success(), "{}", stderr(&started));
+
+    let page = sandbox.visit("myapp.test");
+
+    assert!(page.contains("not allowed to connect"), "{page}");
+    assert!(page.contains("dd-ferryman install"), "{page}");
+    assert!(!page.contains("Start the app"), "{page}");
 }
 
 /// Nor must it take files it is not allowed to see for missing ones. Agents are

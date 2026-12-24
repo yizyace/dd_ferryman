@@ -1,3 +1,5 @@
+use std::error::Error;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use axum::body::Body;
@@ -5,7 +7,7 @@ use axum::extract::State;
 use axum::http::{HeaderValue, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use hyper::Request;
-use hyper_util::client::legacy::Client;
+use hyper_util::client::legacy::{self, Client};
 use hyper_util::rt::TokioExecutor;
 use tracing::{debug, warn};
 
@@ -14,7 +16,7 @@ pub const PORT_FILENAME: &str = ".dd-ferryman";
 #[derive(Clone)]
 pub struct ProxyState {
     apps_dir: PathBuf,
-    client: Client<hyper_util::client::legacy::connect::HttpConnector, Body>,
+    client: Client<legacy::connect::HttpConnector, Body>,
 }
 
 impl ProxyState {
@@ -107,11 +109,8 @@ pub async fn handler(State(state): State<ProxyState>, req: axum::extract::Reques
         Ok(response) => response.map(Body::new),
         Err(e) => {
             warn!(%app_name, port, error = %e, "upstream connection failed");
-            (
-                StatusCode::BAD_GATEWAY,
-                app_failed_page(&app_name, port, e.is_connect()),
-            )
-                .into_response()
+            let page = app_failed_page(&app_name, port, &e);
+            (StatusCode::BAD_GATEWAY, page).into_response()
         }
     }
 }
@@ -141,16 +140,36 @@ fn no_port_page(app_name: &str, reason: &NoPort) -> Response {
 
 /// Says that dd-ferryman is fine, because the usual reaction to a bare "502" is
 /// to restart the proxy instead of the app.
-fn app_failed_page(app_name: &str, port: u16, nothing_listening: bool) -> String {
-    let (problem, fix) = if nothing_listening {
-        ("nothing is listening", "Start the app on that port.")
+fn app_failed_page(app_name: &str, port: u16, error: &legacy::Error) -> String {
+    let (problem, fix) = if is_forbidden(error) {
+        (
+            "it is not allowed to connect to",
+            "It was probably started in a sandbox. \
+             Run this in a normal terminal: dd-ferryman install",
+        )
+    } else if error.is_connect() {
+        (
+            "nothing is listening on",
+            "Start the app on that port. dd-ferryman itself does not need a restart.",
+        )
     } else {
-        ("the app closed the connection", "Check the app's own log.")
+        (
+            "the app closed the connection on",
+            "Check the app's own log. dd-ferryman itself does not need a restart.",
+        )
     };
     format!(
-        "dd-ferryman is running, but {problem} on http://127.0.0.1:{port} for {app_name}.test.\n\
-         {fix} dd-ferryman itself does not need a restart.\n"
+        "dd-ferryman is running, but {problem} http://127.0.0.1:{port} for {app_name}.test.\n\
+         {fix}\n"
     )
+}
+
+/// Whether macOS itself refused, which a daemon has to live with if the command
+/// that started it was confined.
+fn is_forbidden(error: &legacy::Error) -> bool {
+    std::iter::successors(error.source(), |&cause| cause.source())
+        .filter_map(|cause| cause.downcast_ref::<std::io::Error>())
+        .any(|cause| cause.kind() == ErrorKind::PermissionDenied)
 }
 
 #[cfg(test)]

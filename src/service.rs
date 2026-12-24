@@ -56,8 +56,9 @@ impl Service {
         let log = NewLogLines::from_now()?;
         if let Err(e) = self.load() {
             println!(
-                "launchd cannot run dd-ferryman here, so it becomes a plain background process, \
-                 which will not restart after a crash ({e:#})"
+                "launchd cannot run dd-ferryman here ({e:#}), so it becomes a plain background process.\n\
+                 It will not restart after a crash, and if this shell is in a sandbox, so is dd-ferryman.\n\
+                 To fix both, run this in a normal terminal: dd-ferryman install"
             );
             detach()?;
         }
