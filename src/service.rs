@@ -54,14 +54,18 @@ impl Service {
 
     fn launch(&self) -> Result<()> {
         let log = NewLogLines::from_now()?;
-        if let Err(e) = self.load() {
-            println!(
-                "launchd cannot run dd-ferryman here ({e:#}), so it becomes a plain background process.\n\
-                 It will not restart after a crash, and if this shell is in a sandbox, so is dd-ferryman.\n\
-                 To fix both, run this in a normal terminal: dd-ferryman install"
+        let Err(e) = self.load() else {
+            return wait_until_running(&log).context(
+                "launchd tries again every 10 seconds, so dd-ferryman starts by itself \
+                 once the problem is gone",
             );
-            detach()?;
-        }
+        };
+        println!(
+            "launchd cannot run dd-ferryman here ({e:#}), so it becomes a plain background process.\n\
+             It will not restart after a crash, and if this shell is in a sandbox, so is dd-ferryman.\n\
+             To fix both, run this in a normal terminal: dd-ferryman install"
+        );
+        detach()?;
         wait_until_running(&log)
     }
 

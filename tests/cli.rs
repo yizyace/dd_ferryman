@@ -215,7 +215,7 @@ fn stdout(output: &Output) -> String {
 }
 
 fn wait_until(what: &str, mut condition: impl FnMut() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + Duration::from_secs(30);
     while !condition() {
         assert!(Instant::now() < deadline, "timed out waiting until {what}");
         std::thread::sleep(Duration::from_millis(20));
@@ -622,6 +622,25 @@ mod launchd {
 
         // launchd refuses this while it is still busy stopping.
         assert!(sandbox.run(&["start"]).status.success());
+    }
+
+    /// That surprises people unless they are told.
+    #[test]
+    #[ignore = "registers a real launchd service"]
+    fn a_failed_start_succeeds_by_itself_once_the_port_is_free() {
+        let sandbox = Sandbox::installed_with_stubs(&["keychain"]);
+        let mut other = Sandbox::installed();
+        other.https = sandbox.https;
+        let other_program = other.start_daemon();
+
+        let output = sandbox.run(&["start"]);
+        let text = stderr(&output);
+        assert_eq!(output.status.code(), Some(1), "{text}");
+        assert!(text.contains("Address already in use"), "{text}");
+        assert!(text.contains("tries again"), "{text}");
+
+        drop(other_program);
+        wait_until("launchd starts the daemon", || pid(&sandbox).is_some());
     }
 
     /// Agents working side by side all run `start` when they find it down.
