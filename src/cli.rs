@@ -51,14 +51,13 @@ pub enum Commands {
                       version. That does not need sudo, except when upgrading from 0.1."
     )]
     Install,
-    /// Remove everything dd-ferryman has set up on this Mac
-    #[command(
-        long_about = "Remove everything dd-ferryman has set up on this Mac.\n\n\
+    /// Remove dd-ferryman from this Mac
+    #[command(long_about = "Remove dd-ferryman from this Mac.\n\n\
                       Stops the servers and removes the launchd service, /etc/resolver/test, \
                       the trust in the certificate authority, and ~/.dd-ferryman with the \
-                      certificate authority and all linked apps.\n\n\
-                      Requires sudo."
-    )]
+                      certificate authority and all linked apps. An untrusted copy of its \
+                      certificate stays in the system keychain.\n\n\
+                      Requires sudo. macOS also asks for your password in a window.")]
     Uninstall,
     /// Register an app for proxying on a .test domain
     #[command(long_about = "Register an app for proxying on a .test domain.\n\n\
