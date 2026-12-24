@@ -98,7 +98,7 @@ dd-ferryman unlink myapp                  # removes myapp.test (works for both m
 
 1. A local CA certificate in `~/.dd-ferryman/ca/`
 2. Trust for that CA in the macOS system keychain
-3. `/etc/resolver/test`, so `.test` domains resolve to `127.0.0.1`
+3. `/etc/resolver/test`, so `.test` domains resolve to `127.0.0.1`. If another tool put a file there, it is replaced, and `install` shows you what it said.
 4. A launchd service for your user, in `~/Library/LaunchAgents/com.dd-ferryman.plist`
 
 Only 2 and 3 need root. Running it again keeps what is already there.

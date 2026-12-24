@@ -157,7 +157,10 @@ expect 1 "sudo dd-ferryman install" "$FERRYMAN" start
 [ ! -e "$DATA" ] || fail "start left something behind"
 expect 1 "did not accept the certificate" sudo env "PATH=$WORK/refuses:$PATH" "$FERRYMAN" install
 nothing_belongs_to_root
-expect 0 "starts at login" sudo "$FERRYMAN" install
+sudo mkdir -p "$(dirname "$RESOLVER")"
+echo "nameserver 127.0.0.1" | sudo tee "$RESOLVER" >/dev/null
+expect 0 "pointed to another DNS server" sudo "$FERRYMAN" install
+expect 0 "starts at login" "$FERRYMAN" status
 keep_certificate
 expect 0 "e2e.test" "$FERRYMAN" link --port 3000 --name e2e
 upgraded_cleanly

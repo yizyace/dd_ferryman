@@ -191,7 +191,13 @@ fn points_to(server: SocketAddr, resolver: &str) -> bool {
 
 fn write_resolver_file() -> Result<()> {
     let path = RESOLVER_PATH.get();
-    println!("Writing {path}");
+    match std::fs::read_to_string(&path) {
+        Ok(old) => println!(
+            "Replacing {path}, which pointed to another DNS server:\n{}",
+            old.trim_end()
+        ),
+        Err(_) => println!("Writing {path}"),
+    }
     if let Some(parent) = Path::new(&path).parent() {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("failed to create {}", parent.display()))?;
