@@ -53,7 +53,7 @@ dd-ferryman install
 |---------|---------------|------------|
 | `dd-ferryman is not running` | It was stopped, or has not been started yet. | `dd-ferryman start` |
 | `still needs its one-time setup` | Something only root can set up is missing. | `sudo dd-ferryman install`, with someone there to type the password |
-| `an older version that runs as root` | 0.1.x is still running. It works. | `sudo dd-ferryman install`, whenever it suits you |
+| `an older version that runs as root` | 0.1.x is still running. It works, but may not come back after a restart of your Mac. | `sudo dd-ferryman install` before that |
 | `Cannot tell whether dd-ferryman is running: this shell is not allowed to use the network` | Your shell is in a sandbox. This says nothing about dd-ferryman. | Run the command outside the sandbox |
 | `Cannot tell whether dd-ferryman is running: another program, such as puma-dev, …` | That program has the DNS port. | Stop it, then `dd-ferryman start` |
 | A page saying that nothing is listening on your app's port | dd-ferryman works. Your app is not running. | Start your app |

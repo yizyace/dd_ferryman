@@ -209,7 +209,7 @@ else
 fi
 use_version "$NEW"
 expect 0 "older version that runs as root" "$FERRYMAN" status
-expect 0 "no hurry" "$FERRYMAN" start
+expect 0 "will not survive a restart" "$FERRYMAN" start
 runs_as root
 stay_connected
 expect 0 "Waiting for macOS to release port 443" sudo "$FERRYMAN" install

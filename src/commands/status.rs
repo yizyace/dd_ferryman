@@ -2,7 +2,7 @@ use std::process::ExitCode;
 
 use anyhow::Result;
 
-use crate::health::{self, FINISH_UPGRADE, Health};
+use crate::health::{self, Health};
 use crate::service::Service;
 use crate::settings::{DNS_ADDR, HTTPS_ADDR, RESOLVER_PATH};
 use crate::{paths, setup};
@@ -57,7 +57,7 @@ fn report(
                 StartedBy::Nobody => "not installed, keep it running with: dd-ferryman install",
             };
             let upgrade = match started_by {
-                StartedBy::OldService => format!("\n{FINISH_UPGRADE}\n"),
+                StartedBy::OldService => format!("\n{}\n", finish_upgrade(started_by)),
                 _ if version == INSTALLED_VERSION => String::new(),
                 _ => format!(
                     "\nv{INSTALLED_VERSION} is installed, but v{version} is still running. \
@@ -76,7 +76,8 @@ fn report(
         }
         Health::Outdated => format!(
             "dd-ferryman is running, but it is an older version that runs as root\n\
-             {FINISH_UPGRADE}\n"
+             {}\n",
+            finish_upgrade(started_by)
         ),
         Health::Stopped => {
             // Not being allowed to look is something for `start` to explain.
@@ -92,6 +93,21 @@ fn report(
         }
     };
     Ok(text)
+}
+
+/// What to do about an old version. Agents read this too, and must not end up
+/// waiting for a password while it is working fine.
+fn finish_upgrade(started_by: &StartedBy) -> &'static str {
+    match started_by {
+        StartedBy::OldService => {
+            "It works, so there is no hurry. \
+             Finish the upgrade when convenient: sudo dd-ferryman install"
+        }
+        StartedBy::Service | StartedBy::Nobody => {
+            "It works, so there is no hurry, but it will not survive a restart of this Mac. \
+             Finish the upgrade before that: sudo dd-ferryman install"
+        }
+    }
 }
 
 #[cfg(test)]
@@ -153,6 +169,7 @@ mod tests {
 
         assert!(text.starts_with("dd-ferryman is running"), "{text}");
         assert!(text.contains("no hurry"), "{text}");
+        assert!(text.contains("restart of this Mac"), "{text}");
         assert!(text.contains("sudo dd-ferryman install"), "{text}");
     }
 }

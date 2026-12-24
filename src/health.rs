@@ -29,11 +29,6 @@ pub enum Health {
     Unknown(String),
 }
 
-/// What to do about `Outdated`. Agents read this too, and must not end up
-/// waiting for a password while the old version is working fine.
-pub const FINISH_UPGRADE: &str = "It works, so there is no hurry. \
-     Finish the upgrade when convenient: sudo dd-ferryman install";
-
 pub fn check() -> Result<Health> {
     Ok(probe(DNS_ADDR.addr()?, Duration::from_secs(1)))
 }
