@@ -2,7 +2,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
-use tokio::net::{TcpListener, UdpSocket};
+use tokio::net::UdpSocket;
 use tokio::signal::unix::{SignalKind, signal};
 use tracing::info;
 
@@ -29,16 +29,13 @@ pub async fn run_foreground() -> Result<()> {
     let cert_resolver = Arc::new(tls::resolver::CertResolver::new(ca));
     let proxy_state = proxy::ProxyState::new(paths::apps_dir()?);
 
-    // Claim both ports before answering on either: a daemon that answers DNS
-    // is taken to be fully up.
+    // Claim both ports before answering on either, and DNS last, because
+    // whoever finds that port taken expects an answer.
+    let https_listener = server::bind(HTTPS_ADDR.addr()?).await?;
     let dns_addr = DNS_ADDR.addr()?;
     let dns_socket = UdpSocket::bind(dns_addr)
         .await
         .with_context(|| format!("failed to bind DNS server to {dns_addr}"))?;
-    let https_addr = HTTPS_ADDR.addr()?;
-    let https_listener = TcpListener::bind(https_addr)
-        .await
-        .with_context(|| format!("failed to bind HTTPS server to {https_addr}"))?;
 
     let mut sigterm = signal(SignalKind::terminate()).context("failed to listen for SIGTERM")?;
     let mut sigint = signal(SignalKind::interrupt()).context("failed to listen for SIGINT")?;

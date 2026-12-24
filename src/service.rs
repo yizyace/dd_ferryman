@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 
 use crate::health::{self, Health};
-use crate::settings::{self, SERVICE_LABEL};
-use crate::{paths, process, setup};
+use crate::settings::{self, HTTPS_ADDR, SERVICE_LABEL};
+use crate::{paths, process, server, setup};
 
 /// Why `stop` leaves alone what 0.1.x has set up.
 const ONLY_ROOT_CAN_STOP_IT: &str = "an older version set dd-ferryman up to run as root, \
@@ -266,12 +266,22 @@ impl NewLogLines {
 
 /// Being started is not the same as working, so wait for an answer.
 fn wait_until_running(log: &NewLogLines) -> Result<()> {
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut deadline = Instant::now() + Duration::from_secs(15);
+    let mut waits_for_port = false;
     loop {
         if matches!(health::check()?, Health::Running { .. }) {
             return Ok(());
         }
         let news = log.read();
+        if !waits_for_port && news.contains(server::WAITING) {
+            waits_for_port = true;
+            deadline += server::PATIENCE;
+            println!(
+                "Waiting for macOS to release port {}. It can hold on to closed connections \
+                 for a minute",
+                HTTPS_ADDR.addr()?.port()
+            );
+        }
         if news.contains("Error: ") || Instant::now() > deadline {
             bail!("the daemon does not answer. Its log says:\n\n{news}");
         }

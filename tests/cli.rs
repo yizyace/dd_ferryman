@@ -365,6 +365,27 @@ fn start_shows_why_the_daemon_could_not_start() {
     assert!(text.contains("Using sudo would not help"), "{text}");
 }
 
+/// When the old root daemon stops, macOS remembers its connections for up to a
+/// minute, and nobody else gets the port until then. A port that is taken but
+/// not listening behaves the same.
+#[test]
+fn start_waits_while_only_leftovers_hold_the_port() {
+    let sandbox = Sandbox::installed();
+    let leftovers = tokio::net::TcpSocket::new_v4().unwrap();
+    leftovers.bind(sandbox.https).unwrap();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(2));
+        drop(leftovers);
+    });
+
+    let output = sandbox.run(&["start"]);
+
+    assert!(output.status.success(), "{}", stderr(&output));
+    let text = stdout(&output);
+    assert!(text.contains("Waiting for macOS to release"), "{text}");
+    assert!(TcpStream::connect(sandbox.https).is_ok());
+}
+
 /// In here nobody can ask macOS whether it trusts the certificate. Taking that
 /// for a no would send people to sudo for nothing.
 #[cfg(target_os = "macos")]
