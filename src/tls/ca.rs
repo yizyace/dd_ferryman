@@ -1,4 +1,5 @@
 use std::fs;
+use std::io::{ErrorKind, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
@@ -72,18 +73,23 @@ fn ca_exists_in(dir: &Path) -> Result<bool> {
 
 fn save_ca_to(bundle: &CaBundle, dir: &Path) -> Result<()> {
     fs::create_dir_all(dir).context("failed to create CA directory")?;
-    fs::write(dir.join("ca.crt"), bundle.cert.pem()).context("failed to write CA cert")?;
-    fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(dir.join("ca.key"))
-        .and_then(|mut f| {
-            std::io::Write::write_all(&mut f, bundle.key_pair.serialize_pem().as_bytes())
-        })
-        .context("failed to write CA key")?;
-    Ok(())
+    create_file(&dir.join("ca.crt"), 0o644, &bundle.cert.pem())?;
+    create_file(&dir.join("ca.key"), 0o600, &bundle.key_pair.serialize_pem())
+}
+
+/// Puts a new file in the place of whatever is there. Writing to what is there
+/// would follow a symlink, and setup runs as root.
+fn create_file(path: &Path, mode: u32, contents: &str) -> Result<()> {
+    match fs::remove_file(path) {
+        Err(e) if e.kind() != ErrorKind::NotFound => Err(e),
+        _ => fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(mode)
+            .open(path)
+            .and_then(|mut file| file.write_all(contents.as_bytes())),
+    }
+    .with_context(|| format!("failed to write {}", path.display()))
 }
 
 fn load_ca_from(dir: &Path) -> Result<CaBundle> {
@@ -167,6 +173,22 @@ mod tests {
         save_ca_to(&bundle, &nested).unwrap();
         assert!(nested.join("ca.crt").exists());
         assert!(nested.join("ca.key").exists());
+    }
+
+    /// Setup runs as root, and somebody may have put the link there for it.
+    #[test]
+    fn a_link_in_place_of_a_file_is_replaced_and_not_followed() {
+        let dir = TempDir::new().unwrap();
+        let elsewhere = dir.path().join("elsewhere");
+        fs::write(&elsewhere, "precious").unwrap();
+        for file in ["ca.crt", "ca.key"] {
+            std::os::unix::fs::symlink(&elsewhere, dir.path().join(file)).unwrap();
+        }
+
+        save_ca_to(&generate_ca().unwrap(), dir.path()).unwrap();
+
+        assert_eq!(fs::read_to_string(&elsewhere).unwrap(), "precious");
+        assert!(load_ca_from(dir.path()).is_ok());
     }
 
     #[test]
