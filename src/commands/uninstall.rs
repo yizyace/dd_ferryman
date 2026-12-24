@@ -120,7 +120,7 @@ mod tests {
     fn cleanup_plan_nothing_installed() {
         let steps = detect_cleanup(false, None, false, None, None);
 
-        assert!(steps.is_empty());
+        assert_eq!(steps, []);
     }
 
     #[test]
