@@ -29,7 +29,11 @@ fn main() -> Result<ExitCode> {
     match command {
         Commands::Start { foreground: true } => {
             setup_logging();
-            Runtime::new()?.block_on(commands::start::run_foreground())?;
+            let runtime = Runtime::new()?;
+            let result = runtime.block_on(commands::start::run_foreground());
+            // Anything else would wait for files that nobody lets it read.
+            runtime.shutdown_background();
+            result?;
         }
         Commands::Start { foreground: false } => return commands::start::run(),
         Commands::Stop => commands::stop::run()?,

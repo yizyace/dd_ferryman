@@ -74,7 +74,11 @@ pub async fn handler(State(state): State<ProxyState>, req: axum::extract::Reques
         return (StatusCode::NOT_FOUND, "no .test domain in Host header").into_response();
     };
 
-    let port = match resolve_port(&state.apps_dir, &app_name) {
+    // Reading a file can take until someone allows it: macOS asks first when a
+    // project is in a folder such as Documents. That must not hold up others.
+    let (apps_dir, name) = (state.apps_dir, app_name.clone());
+    let port = tokio::task::spawn_blocking(move || resolve_port(&apps_dir, &name)).await;
+    let port = match port.expect("looking up a port does not panic") {
         Ok(port) => port,
         Err(reason) => {
             warn!(%app_name, ?reason, "nowhere to send the request");
@@ -127,7 +131,7 @@ fn no_port_page(app_name: &str, reason: &NoPort) -> Response {
             format!(
                 "dd-ferryman is running and {app_name}.test is linked, but its port is not set.\n\
                  The linked folder needs a file named {PORT_FILENAME} with nothing but the port \
-                 number in it.\n\
+                 number in it, and macOS has to let dd-ferryman read it.\n\
                  See which folder that is with: ls -l ~/.dd-ferryman/apps/{app_name}\n"
             ),
         ),

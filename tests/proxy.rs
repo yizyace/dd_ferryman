@@ -1,7 +1,7 @@
 //! Sends real HTTPS requests through the proxy to a small scripted app.
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::body::Body;
 use dd_ferryman::proxy::ProxyState;
@@ -157,6 +157,33 @@ async fn an_app_that_hangs_up_is_told_apart_from_one_that_is_down() {
     assert_eq!(response.status(), 502);
     let page = text(response).await;
     assert!(page.contains("closed the connection"), "{page}");
+}
+
+/// Before a program may read a folder such as Documents, macOS asks the user.
+/// Until someone answers, reading from there hangs.
+#[tokio::test]
+async fn a_port_that_takes_long_to_read_does_not_hold_up_other_apps() {
+    let proxy = Proxy::start().await;
+    let reply = "HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok";
+    proxy.link("quick", app(reply, true).await);
+    // Reading from a pipe takes until somebody writes to it.
+    let pipe = proxy.apps.path().join("stuck");
+    let mkfifo = std::process::Command::new("mkfifo").arg(&pipe).status();
+    assert!(mkfifo.unwrap().success());
+    let began = Instant::now();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(1500));
+        std::fs::write(pipe, "not a port").unwrap();
+    });
+
+    let (stuck, quick) = tokio::join!(proxy.get("stuck.test"), async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        (proxy.get("quick.test").await.status(), began.elapsed())
+    });
+
+    assert_eq!(quick.0, 200);
+    assert!(quick.1 < Duration::from_secs(1), "waited {:?}", quick.1);
+    assert_eq!(stuck.status(), 502);
 }
 
 /// Linking it again, as the page for unknown apps says, would not help.
