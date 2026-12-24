@@ -5,8 +5,9 @@
 //! Nothing here can touch an installed dd-ferryman.
 
 use std::collections::BTreeSet;
+use std::fs::File;
 use std::io::Read;
-use std::net::{Ipv4Addr, SocketAddr, TcpStream, UdpSocket};
+use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::path::PathBuf;
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicU16, Ordering};
@@ -17,6 +18,7 @@ use tempfile::TempDir;
 
 struct Sandbox {
     home: TempDir,
+    path: String,
     dns: SocketAddr,
     https: SocketAddr,
 }
@@ -25,30 +27,79 @@ impl Sandbox {
     fn new() -> Self {
         Self {
             home: TempDir::new().unwrap(),
+            path: std::env::var("PATH").unwrap(),
             dns: SocketAddr::from((Ipv4Addr::LOCALHOST, spare_port())),
             https: SocketAddr::from((Ipv4Addr::LOCALHOST, spare_port())),
         }
     }
 
+    /// What `sudo dd-ferryman install` leaves behind, without involving the
+    /// real keychain or launchd.
+    fn installed() -> Self {
+        Self::installed_with_stubs(&["keychain", "no-launchd"])
+    }
+
+    /// Uses the programs in `tests/stubs/<name>` instead of the real ones.
+    fn installed_with_stubs(names: &[&str]) -> Self {
+        let mut sandbox = Self::new();
+        // Running it once creates the certificate authority.
+        drop(sandbox.start_daemon());
+        std::fs::write(sandbox.resolver(), "").unwrap();
+        for name in names {
+            let stubs = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/stubs");
+            sandbox.path = format!("{stubs}/{name}:{}", sandbox.path);
+        }
+        sandbox
+    }
+
+    /// Without symlinks, which is what a confined process gets to see.
+    fn data(&self) -> PathBuf {
+        let home = self.home.path().canonicalize().unwrap();
+        home.join(".dd-ferryman")
+    }
+
+    fn resolver(&self) -> PathBuf {
+        self.home.path().join("resolver")
+    }
+
+    fn old_service(&self) -> PathBuf {
+        self.home.path().join("old.plist")
+    }
+
     fn command(&self, args: &[&str]) -> Command {
-        let label = format!("com.dd-ferryman.test-{}", self.dns.port());
         let mut command = Command::new(env!("CARGO_BIN_EXE_dd-ferryman"));
         command
             .args(args)
             .env("HOME", self.home.path())
+            .env("PATH", &self.path)
             .env("DD_FERRYMAN_DNS_ADDR", self.dns.to_string())
             .env("DD_FERRYMAN_HTTPS_ADDR", self.https.to_string())
-            .env(
-                "DD_FERRYMAN_RESOLVER_PATH",
-                self.home.path().join("resolver"),
-            )
-            .env("DD_FERRYMAN_SERVICE_LABEL", label)
+            .env("DD_FERRYMAN_RESOLVER_PATH", self.resolver())
+            .env("DD_FERRYMAN_SERVICE_LABEL", self.service_label())
+            .env("DD_FERRYMAN_OLD_SERVICE", self.old_service())
             .stdin(Stdio::null());
         command
     }
 
+    fn service_label(&self) -> String {
+        format!("com.dd-ferryman.test-{}", self.dns.port())
+    }
+
     fn run(&self, args: &[&str]) -> Output {
         self.command(args).output().unwrap()
+    }
+
+    /// Runs a command the way agents often do, with some of macOS off limits.
+    #[cfg(target_os = "macos")]
+    fn run_confined(&self, rule: &str, args: &[&str]) -> Output {
+        let command = self.command(args);
+        Command::new("sandbox-exec")
+            .args(["-p", &format!("(version 1)(allow default){rule}")])
+            .arg(command.get_program())
+            .args(command.get_args())
+            .envs(command.get_envs().filter_map(|(k, v)| Some((k, v?))))
+            .output()
+            .unwrap()
     }
 
     /// Every file under the temporary HOME, to notice side effects.
@@ -104,6 +155,13 @@ impl Sandbox {
     }
 }
 
+impl Drop for Sandbox {
+    /// `start` leaves a daemon running in the background.
+    fn drop(&mut self) {
+        let _ = self.command(&["stop"]).output();
+    }
+}
+
 struct Daemon(Child);
 
 impl Daemon {
@@ -139,7 +197,7 @@ fn stdout(output: &Output) -> String {
 }
 
 fn wait_until(what: &str, mut condition: impl FnMut() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(15);
     while !condition() {
         assert!(Instant::now() < deadline, "timed out waiting until {what}");
         std::thread::sleep(Duration::from_millis(20));
@@ -192,19 +250,297 @@ fn status_says_how_to_start_a_stopped_daemon_without_sudo() {
 fn status_admits_when_a_sandbox_keeps_it_from_looking() {
     let sandbox = Sandbox::new();
     let _daemon = sandbox.start_daemon();
-    let status = sandbox.command(&["status"]);
 
-    let output = Command::new("sandbox-exec")
-        .args(["-p", "(version 1)(allow default)(deny network*)"])
-        .arg(status.get_program())
-        .args(status.get_args())
-        .envs(status.get_envs().filter_map(|(k, v)| Some((k, v?))))
-        .output()
-        .unwrap();
+    let output = sandbox.run_confined("(deny network*)", &["status"]);
 
     let text = stdout(&output);
     assert_eq!(output.status.code(), Some(1), "{text}");
     assert!(text.contains("Cannot tell"), "{text}");
     assert!(text.contains("sandbox"), "{text}");
     assert!(!text.contains("not running"), "{text}");
+}
+
+fn stderr(output: &Output) -> String {
+    String::from_utf8(output.stderr.clone()).unwrap()
+}
+
+/// Agents run `start` to be sure the daemon is up, so that has to succeed.
+#[test]
+fn start_succeeds_when_already_running() {
+    let sandbox = Sandbox::new();
+    let daemon = sandbox.start_daemon();
+
+    let output = sandbox.run(&["start"]);
+
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(stdout(&output).contains(&daemon.0.id().to_string()));
+}
+
+/// Waiting for a password nobody is there to type is how agents got stuck.
+#[test]
+fn start_without_setup_fails_at_once_and_names_the_one_command() {
+    let sandbox = Sandbox::new();
+    let began = Instant::now();
+
+    let output = sandbox.run(&["start"]);
+
+    let text = stderr(&output);
+    assert_eq!(output.status.code(), Some(1), "{text}");
+    assert!(text.contains("sudo dd-ferryman install"), "{text}");
+    assert!(began.elapsed() < Duration::from_secs(3));
+    assert_eq!(sandbox.files(), BTreeSet::new(), "left something behind");
+}
+
+#[test]
+fn stop_ends_a_daemon_that_was_started_by_hand() {
+    let sandbox = Sandbox::new();
+    let _daemon = sandbox.start_daemon();
+
+    let output = sandbox.run(&["stop"]);
+
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(!sandbox.resolves("probe.test"));
+    assert_eq!(sandbox.run(&["status"]).status.code(), Some(1));
+}
+
+#[test]
+fn a_second_daemon_fails_clearly_and_leaves_the_first_alone() {
+    let sandbox = Sandbox::new();
+    let daemon = sandbox.start_daemon();
+
+    let output = sandbox.run(&["start", "--foreground"]);
+
+    assert_eq!(output.status.code(), Some(1));
+    assert!(stderr(&output).contains("Address already in use"));
+    let status = stdout(&sandbox.run(&["status"]));
+    assert!(status.contains(&daemon.0.id().to_string()), "{status}");
+}
+
+/// It used to delete whatever it could and report success for the rest, which
+/// for an ordinary user meant losing the CA and every linked app.
+#[test]
+fn uninstall_without_root_touches_nothing() {
+    let sandbox = Sandbox::new();
+    let apps = sandbox.data().join("apps");
+    std::fs::create_dir_all(&apps).unwrap();
+    std::fs::write(apps.join("myapp"), "3000").unwrap();
+    std::fs::write(sandbox.resolver(), "").unwrap();
+    let files = sandbox.files();
+
+    let output = sandbox.run(&["uninstall"]);
+
+    assert_eq!(sandbox.files(), files);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(stderr(&output).contains("sudo dd-ferryman uninstall"));
+}
+
+#[test]
+fn start_works_without_launchd() {
+    let sandbox = Sandbox::installed();
+
+    let started = sandbox.run(&["start"]);
+
+    assert!(started.status.success(), "{}", stderr(&started));
+    let text = stdout(&started);
+    assert!(text.contains("plain background process"), "{text}");
+    assert!(text.contains("dd-ferryman is running"), "{text}");
+    // Ready by the time `start` returns, not some time later.
+    assert!(sandbox.resolves("probe.test"));
+    assert!(TcpStream::connect(sandbox.https).is_ok());
+
+    assert!(sandbox.run(&["stop"]).status.success());
+    assert!(!sandbox.resolves("probe.test"));
+}
+
+#[test]
+fn start_shows_why_the_daemon_could_not_start() {
+    let sandbox = Sandbox::installed();
+    let _other_program = TcpListener::bind(sandbox.https).unwrap();
+
+    let output = sandbox.run(&["start"]);
+
+    let text = stderr(&output);
+    assert_eq!(output.status.code(), Some(1), "{text}");
+    assert!(text.contains("Address already in use"), "{text}");
+    assert!(text.contains("Using sudo would not help"), "{text}");
+}
+
+/// In here nobody can ask macOS whether it trusts the certificate. Taking that
+/// for a no would send people to sudo for nothing.
+#[cfg(target_os = "macos")]
+#[test]
+fn start_works_where_the_keychain_and_launchd_are_out_of_reach() {
+    let sandbox = Sandbox::installed_with_stubs(&[]);
+
+    let output = sandbox.run_confined("(deny mach-lookup)", &["start"]);
+
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(sandbox.resolves("probe.test"));
+}
+
+/// Nor must it take files it is not allowed to see for missing ones. Agents are
+/// often kept away from private keys.
+#[cfg(target_os = "macos")]
+#[test]
+fn start_does_not_blame_hidden_files_on_the_setup() {
+    let sandbox = Sandbox::installed();
+    let data = sandbox.data();
+    let key = data.join("ca/ca.key");
+
+    for rule in [
+        format!("(deny file-read* (subpath {data:?}))"),
+        format!("(deny file-read* (literal {key:?}))"),
+        format!("(deny file-read-data (literal {key:?}))"),
+    ] {
+        let output = sandbox.run_confined(&rule, &["start"]);
+
+        let text = stderr(&output);
+        assert_eq!(output.status.code(), Some(1), "{rule}: {text}");
+        assert!(text.contains("Using sudo would not help"), "{rule}: {text}");
+        assert!(!text.contains("sudo dd-ferryman"), "{rule}: {text}");
+    }
+}
+
+/// 0.1.x kept the key for root, which only root can change.
+#[test]
+fn start_wants_a_key_that_the_user_can_read() {
+    let sandbox = Sandbox::installed();
+    let key = sandbox.data().join("ca/ca.key");
+    std::fs::remove_file(&key).unwrap();
+    std::os::unix::fs::symlink("/etc/hosts", &key).unwrap(); // Belongs to root.
+
+    let output = sandbox.run(&["start"]);
+
+    let text = stderr(&output);
+    assert_eq!(output.status.code(), Some(1), "{text}");
+    assert!(text.contains("belongs to root"), "{text}");
+    assert!(text.contains("sudo dd-ferryman install"), "{text}");
+}
+
+/// While it waited, `uninstall` may have removed everything.
+#[test]
+fn start_looks_at_the_setup_after_waiting_its_turn() {
+    let sandbox = Sandbox::installed();
+    let turn = File::open(sandbox.data()).unwrap();
+    turn.lock().unwrap();
+    let start = sandbox
+        .command(&["start"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    std::fs::remove_file(sandbox.resolver()).unwrap();
+    drop(turn);
+
+    let output = start.wait_with_output().unwrap();
+
+    let text = stderr(&output);
+    assert_eq!(output.status.code(), Some(1), "{text}");
+    assert!(text.contains("sudo dd-ferryman install"), "{text}");
+}
+
+/// After `brew upgrade` and a reboot, the old service runs the new version.
+#[test]
+fn the_old_root_service_gets_the_same_advice_everywhere() {
+    let sandbox = Sandbox::installed();
+    let _daemon = sandbox.start_daemon();
+    std::fs::write(sandbox.old_service(), "").unwrap();
+
+    let status = stdout(&sandbox.run(&["status"]));
+    assert!(status.contains("dd-ferryman is running"), "{status}");
+    assert!(status.contains("no hurry"), "{status}");
+    assert_eq!(status.matches("dd-ferryman install").count(), 1, "{status}");
+    assert!(status.contains("sudo dd-ferryman install"), "{status}");
+
+    let began = Instant::now();
+    let stop = sandbox.run(&["stop"]);
+    let text = stderr(&stop);
+    assert_eq!(stop.status.code(), Some(1), "{text}");
+    assert!(text.contains("sudo dd-ferryman install"), "{text}");
+    assert!(began.elapsed() < Duration::from_secs(3), "{text}");
+    assert!(sandbox.resolves("probe.test"));
+}
+
+/// It would keep starting a daemon of its own, and the two would fight over the
+/// ports. Only root can remove it.
+#[test]
+fn start_wants_the_old_root_service_removed_first() {
+    let sandbox = Sandbox::installed();
+    std::fs::write(sandbox.old_service(), "").unwrap();
+
+    let output = sandbox.run(&["start"]);
+
+    let text = stderr(&output);
+    assert_eq!(output.status.code(), Some(1), "{text}");
+    assert!(text.contains("sudo dd-ferryman install"), "{text}");
+}
+
+/// Not part of a plain `cargo test`, because these register real services with
+/// launchd, under names of their own. Run them with `-- --include-ignored`.
+#[cfg(target_os = "macos")]
+mod launchd {
+    use super::*;
+
+    fn pid(sandbox: &Sandbox) -> Option<String> {
+        let status = stdout(&sandbox.run(&["status"]));
+        let (_, rest) = status.split_once("PID ")?;
+        Some(rest.split_once(')')?.0.to_owned())
+    }
+
+    fn is_loaded(sandbox: &Sandbox) -> bool {
+        let list = Command::new("launchctl")
+            .args(["list", &sandbox.service_label()])
+            .output();
+        list.unwrap().status.success()
+    }
+
+    #[test]
+    #[ignore = "registers a real launchd service"]
+    fn the_daemon_comes_back_after_a_crash_but_not_after_stop() {
+        let sandbox = Sandbox::installed_with_stubs(&["keychain"]);
+        let started = sandbox.run(&["start"]);
+        assert!(started.status.success(), "{}", stderr(&started));
+        assert!(stdout(&started).contains("starts at login"));
+        assert!(is_loaded(&sandbox));
+
+        let crashed = pid(&sandbox).unwrap();
+        let kill = Command::new("kill").args(["-9", &crashed]).status();
+        assert!(kill.unwrap().success());
+        wait_until("launchd restarts the daemon", || {
+            pid(&sandbox).is_some_and(|pid| pid != crashed)
+        });
+
+        assert!(sandbox.run(&["stop"]).status.success());
+        assert_eq!(pid(&sandbox), None);
+        // Or it would come back later: launchd takes ten seconds to restart
+        // something that has only just started.
+        assert!(!is_loaded(&sandbox));
+
+        // launchd refuses this while it is still busy stopping.
+        assert!(sandbox.run(&["start"]).status.success());
+    }
+
+    /// Agents working side by side all run `start` when they find it down.
+    #[test]
+    #[ignore = "registers a real launchd service"]
+    fn starting_several_at_once_succeeds_for_all() {
+        let sandbox = Sandbox::installed_with_stubs(&["keychain"]);
+
+        let starting: Vec<Child> = (0..6)
+            .map(|_| {
+                sandbox
+                    .command(&["start"])
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .unwrap()
+            })
+            .collect();
+
+        for child in starting {
+            let output = child.wait_with_output().unwrap();
+            assert!(output.status.success(), "{}", stderr(&output));
+        }
+    }
 }

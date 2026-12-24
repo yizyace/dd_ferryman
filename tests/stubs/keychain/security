@@ -1,0 +1,3 @@
+#!/bin/sh
+# Stands in for a keychain that trusts every certificate.
+exit 0

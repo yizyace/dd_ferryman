@@ -1,7 +1,9 @@
-use std::os::unix::fs::MetadataExt;
-use std::path::PathBuf;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
+
+use crate::privilege::User;
 
 pub(crate) fn data_dir() -> Result<PathBuf> {
     let home = dirs::home_dir().context("could not determine home directory")?;
@@ -24,10 +26,6 @@ pub fn apps_dir() -> Result<PathBuf> {
     Ok(data_dir()?.join("apps"))
 }
 
-pub fn pid_path() -> Result<PathBuf> {
-    Ok(data_dir()?.join("ferryman.pid"))
-}
-
 pub fn log_path() -> Result<PathBuf> {
     Ok(data_dir()?.join("ferryman.log"))
 }
@@ -40,33 +38,75 @@ pub fn ensure_dirs() -> Result<()> {
     Ok(())
 }
 
-/// Chown the data directory and its immediate children to match the real
-/// user's home directory ownership.  This fixes the case where `sudo`
-/// created the dirs as root but `link`/`unlink` run unprivileged.
+/// Hands over what `sudo` or an older version created as root, so the daemon
+/// and `link` can use it without privileges.
 ///
-/// Errors are intentionally ignored — if we aren't root the chown is
-/// unnecessary (dirs already belong to us) or impossible anyway.
-pub(crate) fn fix_data_dir_ownership() -> Result<()> {
-    let home = dirs::home_dir().context("could not determine home directory")?;
-    let home_meta = std::fs::metadata(&home)
-        .with_context(|| format!("failed to stat home directory: {}", home.display()))?;
-
-    let uid = home_meta.uid();
-    let gid = home_meta.gid();
-
-    let data = data_dir()?;
-    let _ = std::os::unix::fs::chown(&data, Some(uid), Some(gid));
-
-    for entry in std::fs::read_dir(&data).into_iter().flatten().flatten() {
-        let _ = std::os::unix::fs::chown(entry.path(), Some(uid), Some(gid));
+/// Never follows symlinks, because this runs as root, and linked apps point to
+/// directories that are none of our business.
+pub fn give_data_dir_to(user: User) -> Result<()> {
+    for dir in [data_dir()?, ca_dir()?, apps_dir()?] {
+        give(&dir, user)?;
     }
+    Ok(())
+}
 
+fn give(dir: &Path, user: User) -> Result<()> {
+    match std::fs::symlink_metadata(dir) {
+        Ok(meta) if meta.is_dir() => {}
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Ok(_) => bail!("{} has to be a real directory", dir.display()),
+        Err(e) => return Err(e).with_context(|| format!("cannot look at {}", dir.display())),
+    }
+    let mut owned = vec![dir.to_owned()];
+    for entry in
+        std::fs::read_dir(dir).with_context(|| format!("failed to list {}", dir.display()))?
+    {
+        owned.push(entry?.path());
+    }
+    for path in owned {
+        std::os::unix::fs::lchown(&path, Some(user.uid), Some(user.gid))
+            .with_context(|| format!("failed to change the owner of {}", path.display()))?;
+    }
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::MetadataExt;
+
     use super::*;
+
+    /// Giving a file to its owner changes nothing except this.
+    fn changed(path: &Path) -> (i64, i64) {
+        let meta = std::fs::symlink_metadata(path).unwrap();
+        (meta.ctime(), meta.ctime_nsec())
+    }
+
+    #[test]
+    fn gives_away_links_but_not_what_they_point_to() {
+        let me = User {
+            uid: rustix::process::getuid().as_raw(),
+            gid: rustix::process::getgid().as_raw(),
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let (apps, project) = (dir.path().join("apps"), dir.path().join("project"));
+        std::fs::create_dir(&apps).unwrap();
+        std::fs::create_dir(&project).unwrap();
+        std::os::unix::fs::symlink(&project, apps.join("myapp")).unwrap();
+        let (link_before, project_before) = (changed(&apps.join("myapp")), changed(&project));
+        std::thread::sleep(std::time::Duration::from_millis(10));
+
+        give(&apps, me).unwrap();
+
+        assert_ne!(changed(&apps.join("myapp")), link_before);
+        assert_eq!(changed(&project), project_before);
+
+        std::os::unix::fs::symlink(&project, dir.path().join("elsewhere")).unwrap();
+        assert!(give(&dir.path().join("elsewhere"), me).is_err());
+        assert_eq!(changed(&project), project_before);
+
+        assert!(give(&dir.path().join("missing"), me).is_ok());
+    }
 
     #[test]
     fn data_dir_is_under_home() {

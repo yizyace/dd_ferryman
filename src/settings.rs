@@ -29,6 +29,25 @@ pub const RESOLVER_PATH: Setting = Setting {
     default: "/etc/resolver/test",
 };
 
+pub const SERVICE_LABEL: Setting = Setting {
+    env: "DD_FERRYMAN_SERVICE_LABEL",
+    default: "com.dd-ferryman",
+};
+
+/// The service 0.1.x installed, which runs the daemon as root.
+pub const OLD_SERVICE: Setting = Setting {
+    env: "DD_FERRYMAN_OLD_SERVICE",
+    default: "/Library/LaunchDaemons/com.dd-ferryman.plist",
+};
+
+/// Overrides the daemon needs to be started with to end up on the same ports.
+pub fn daemon_overrides() -> Vec<(&'static str, String)> {
+    [DNS_ADDR, HTTPS_ADDR]
+        .iter()
+        .filter_map(|setting| Some((setting.env, std::env::var(setting.env).ok()?)))
+        .collect()
+}
+
 impl Setting {
     pub fn get(&self) -> String {
         std::env::var(self.env).unwrap_or_else(|_| self.default.to_owned())

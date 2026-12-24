@@ -1,0 +1,3 @@
+#!/bin/sh
+# Stands in for launchd when the user has no login session, as over SSH.
+exit 1

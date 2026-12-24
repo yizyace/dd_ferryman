@@ -217,6 +217,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "rcgen",
+ "rustix",
  "rustls",
  "simple-dns",
  "tempfile",

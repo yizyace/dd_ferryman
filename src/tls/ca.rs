@@ -31,7 +31,7 @@ fn ca_params() -> CertificateParams {
 }
 
 pub fn ca_exists() -> Result<bool> {
-    Ok(ca_exists_in(&paths::ca_dir()?))
+    ca_exists_in(&paths::ca_dir()?)
 }
 
 pub fn generate_ca() -> Result<CaBundle> {
@@ -43,7 +43,7 @@ pub fn generate_ca() -> Result<CaBundle> {
 
 pub fn load_or_create_ca() -> Result<CaBundle> {
     let dir = paths::ca_dir()?;
-    if ca_exists_in(&dir) {
+    if ca_exists_in(&dir)? {
         load_ca_from(&dir)
     } else {
         paths::ensure_dirs()?;
@@ -53,8 +53,16 @@ pub fn load_or_create_ca() -> Result<CaBundle> {
     }
 }
 
-fn ca_exists_in(dir: &Path) -> bool {
-    dir.join("ca.crt").exists() && dir.join("ca.key").exists()
+/// Fails when it is not allowed to look, which must not be taken for a no.
+fn ca_exists_in(dir: &Path) -> Result<bool> {
+    for file in ["ca.crt", "ca.key"] {
+        let path = dir.join(file);
+        let exists = path.try_exists();
+        if !exists.with_context(|| format!("cannot look for {}", path.display()))? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 fn save_ca_to(bundle: &CaBundle, dir: &Path) -> Result<()> {
@@ -88,7 +96,7 @@ fn load_ca_from(dir: &Path) -> Result<CaBundle> {
 
 #[cfg(test)]
 fn load_or_create_ca_in(dir: &Path) -> Result<CaBundle> {
-    if ca_exists_in(dir) {
+    if ca_exists_in(dir)? {
         load_ca_from(dir)
     } else {
         let bundle = generate_ca()?;
@@ -132,21 +140,21 @@ mod tests {
     #[test]
     fn ca_exists_neither_file() {
         let dir = TempDir::new().unwrap();
-        assert!(!ca_exists_in(dir.path()));
+        assert!(!ca_exists_in(dir.path()).unwrap());
     }
 
     #[test]
     fn ca_exists_cert_only() {
         let dir = TempDir::new().unwrap();
         fs::write(dir.path().join("ca.crt"), "cert-data").unwrap();
-        assert!(!ca_exists_in(dir.path()));
+        assert!(!ca_exists_in(dir.path()).unwrap());
     }
 
     #[test]
     fn ca_exists_key_only() {
         let dir = TempDir::new().unwrap();
         fs::write(dir.path().join("ca.key"), "key-data").unwrap();
-        assert!(!ca_exists_in(dir.path()));
+        assert!(!ca_exists_in(dir.path()).unwrap());
     }
 
     #[test]
@@ -154,7 +162,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let bundle = generate_ca().unwrap();
         save_ca_to(&bundle, dir.path()).unwrap();
-        assert!(ca_exists_in(dir.path()));
+        assert!(ca_exists_in(dir.path()).unwrap());
     }
 
     #[test]
@@ -163,10 +171,10 @@ mod tests {
         // Simulate partial write: only cert file exists
         let bundle = generate_ca().unwrap();
         fs::write(dir.path().join("ca.crt"), bundle.cert.pem()).unwrap();
-        assert!(!ca_exists_in(dir.path()));
+        assert!(!ca_exists_in(dir.path()).unwrap());
 
         let recovered = load_or_create_ca_in(dir.path()).unwrap();
-        assert!(ca_exists_in(dir.path()));
+        assert!(ca_exists_in(dir.path()).unwrap());
         let (cert, _key) = generate_leaf_cert("recovery.test", &recovered).unwrap();
         assert!(cert.pem().contains("BEGIN CERTIFICATE"));
     }
