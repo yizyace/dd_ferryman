@@ -106,16 +106,21 @@ impl Sandbox {
             .unwrap()
     }
 
-    /// The page a browser would show.
     #[cfg(target_os = "macos")]
-    fn visit(&self, name: &str) -> String {
+    fn request(&self, name: &str) -> Output {
         let port = self.https.port();
-        let output = Command::new("curl")
+        Command::new("curl")
             .args(["--silent", "--show-error", "--insecure", "--max-time", "10"])
             .args(["--resolve", &format!("{name}:{port}:127.0.0.1")])
             .arg(format!("https://{name}:{port}/"))
             .output()
-            .unwrap();
+            .unwrap()
+    }
+
+    /// The page a browser would show.
+    #[cfg(target_os = "macos")]
+    fn visit(&self, name: &str) -> String {
+        let output = self.request(name);
         assert!(output.status.success(), "{}", stderr(&output));
         stdout(&output)
     }
@@ -339,6 +344,33 @@ fn stop_ends_a_daemon_that_was_started_by_hand() {
     assert!(output.status.success(), "{}", stderr(&output));
     assert!(!sandbox.resolves("probe.test"));
     assert_eq!(sandbox.run(&["status"]).status.code(), Some(1));
+}
+
+/// macOS may be asking whether dd-ferryman may read a folder, with nobody there
+/// to answer. Like that, reading from a pipe takes until somebody writes to it.
+#[cfg(target_os = "macos")]
+#[test]
+fn the_daemon_stops_even_while_it_waits_for_a_file() {
+    let sandbox = Sandbox::installed();
+    let apps = sandbox.data().join("apps");
+    std::fs::create_dir(&apps).unwrap();
+    let pipe = apps.join("stuck");
+    let mkfifo = Command::new("mkfifo").arg(&pipe).status();
+    assert!(mkfifo.unwrap().success());
+    let mut daemon = sandbox.start_daemon();
+
+    std::thread::scope(|scope| {
+        scope.spawn(|| sandbox.request("stuck.test"));
+        // Opening it takes until the daemon wants to read from it.
+        let (opened, open) = std::sync::mpsc::channel();
+        std::thread::spawn(move || opened.send(File::options().write(true).open(pipe)));
+        let writer = open.recv_timeout(Duration::from_secs(30));
+        let _never_writes = writer.expect("nobody reads from the pipe").unwrap();
+
+        let output = sandbox.run(&["stop"]);
+        assert!(output.status.success(), "{}", stderr(&output));
+        wait_until("the daemon ends", || daemon.0.try_wait().unwrap().is_some());
+    });
 }
 
 #[test]

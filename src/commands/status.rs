@@ -172,4 +172,14 @@ mod tests {
         assert!(text.contains("restart of this Mac"), "{text}");
         assert!(text.contains("sudo dd-ferryman install"), "{text}");
     }
+
+    /// Its service starts it again, so nobody has to hurry.
+    #[test]
+    fn an_older_version_with_a_service_does_not_warn_of_a_restart() {
+        let text = report(&Health::Outdated, Some(true), &StartedBy::OldService).unwrap();
+
+        assert!(text.contains("when convenient"), "{text}");
+        assert!(text.contains("sudo dd-ferryman install"), "{text}");
+        assert!(!text.contains("restart of this Mac"), "{text}");
+    }
 }
