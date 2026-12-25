@@ -34,7 +34,12 @@ pub fn check() -> Result<Health> {
 }
 
 fn probe(addr: SocketAddr, patience: Duration) -> Health {
-    match ask_for_identity(addr, patience) {
+    let mut reply = ask_for_identity(addr, patience);
+    if reply.as_ref().is_err_and(is_timeout) {
+        // It may have been about to exit, in which case the port is free by now.
+        reply = ask_for_identity(addr, patience);
+    }
+    match reply {
         Ok(reply) => identify(&reply).unwrap_or_else(|| {
             Health::Unknown(format!(
                 "another program, such as puma-dev, answers DNS on {addr}"
@@ -42,8 +47,9 @@ fn probe(addr: SocketAddr, patience: Duration) -> Health {
         }),
         Err(e) => match e.kind() {
             ErrorKind::ConnectionRefused => Health::Stopped,
-            ErrorKind::WouldBlock | ErrorKind::TimedOut => Health::Unknown(format!(
-                "something holds {addr} but did not answer within {patience:?}"
+            _ if is_timeout(&e) => Health::Unknown(format!(
+                "something holds {addr} but did not answer within {:?}",
+                patience * 2
             )),
             ErrorKind::PermissionDenied => Health::Unknown(
                 "this shell is not allowed to use the network, probably because of a sandbox"
@@ -52,6 +58,10 @@ fn probe(addr: SocketAddr, patience: Duration) -> Health {
             _ => Health::Unknown(e.to_string()),
         },
     }
+}
+
+fn is_timeout(error: &io::Error) -> bool {
+    matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut)
 }
 
 fn ask_for_identity(addr: SocketAddr, patience: Duration) -> io::Result<Vec<u8>> {
@@ -181,6 +191,19 @@ mod tests {
         let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
         let addr = socket.local_addr().unwrap();
         drop(socket);
+
+        assert_eq!(probe(addr, PATIENCE), Health::Stopped);
+    }
+
+    /// Its port stays taken for a moment after it has stopped answering.
+    #[test]
+    fn a_daemon_that_is_just_stopping_counts_as_stopped() {
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let addr = socket.local_addr().unwrap();
+        std::thread::spawn(move || {
+            socket.recv_from(&mut [0; 512]).unwrap();
+            drop(socket);
+        });
 
         assert_eq!(probe(addr, PATIENCE), Health::Stopped);
     }
