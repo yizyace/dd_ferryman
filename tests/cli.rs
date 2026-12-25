@@ -6,7 +6,7 @@
 
 use std::collections::BTreeSet;
 use std::fs::File;
-use std::io::Read;
+use std::io::{BufRead, BufReader, Read};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::path::PathBuf;
 use std::process::{Child, Command, Output, Stdio};
@@ -91,6 +91,25 @@ impl Sandbox {
 
     fn run(&self, args: &[&str]) -> Output {
         self.command(args).output().unwrap()
+    }
+
+    /// Starts a command and returns as soon as it says `text`.
+    fn run_until(&self, text: &str, args: &[&str]) -> Child {
+        let mut command = self.command(args);
+        command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut child = command.spawn().unwrap();
+        let mut output = BufReader::new(child.stdout.take().unwrap());
+        let said = output
+            .by_ref()
+            .lines()
+            .any(|line| line.unwrap().contains(text));
+        // It could not say anything more if this went away.
+        child.stdout = Some(output.into_inner());
+        if !said {
+            let output = child.wait_with_output().unwrap();
+            panic!("it never said {text:?}: {}", stderr(&output));
+        }
+        child
     }
 
     /// Runs a command the way agents often do, with some of macOS off limits.
@@ -447,16 +466,12 @@ fn start_waits_while_only_leftovers_hold_the_port() {
     let sandbox = Sandbox::installed();
     let leftovers = tokio::net::TcpSocket::new_v4().unwrap();
     leftovers.bind(sandbox.https).unwrap();
-    std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_secs(2));
-        drop(leftovers);
-    });
 
-    let output = sandbox.run(&["start"]);
+    let start = sandbox.run_until("Waiting for macOS to release", &["start"]);
+    drop(leftovers);
 
+    let output = start.wait_with_output().unwrap();
     assert!(output.status.success(), "{}", stderr(&output));
-    let text = stdout(&output);
-    assert!(text.contains("Waiting for macOS to release"), "{text}");
     assert!(TcpStream::connect(sandbox.https).is_ok());
 }
 
@@ -597,16 +612,12 @@ fn a_command_that_waits_for_another_one_says_so() {
     let sandbox = Sandbox::installed();
     let turn = File::open(sandbox.data()).unwrap();
     turn.lock().unwrap();
-    std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_secs(2));
-        drop(turn);
-    });
 
-    let output = sandbox.run(&["start"]);
+    let start = sandbox.run_until("Waiting for another dd-ferryman", &["start"]);
+    drop(turn);
 
+    let output = start.wait_with_output().unwrap();
     assert!(output.status.success(), "{}", stderr(&output));
-    let text = stdout(&output);
-    assert!(text.contains("Waiting for another dd-ferryman"), "{text}");
 }
 
 /// While it waited, `uninstall` may have removed everything.
@@ -615,13 +626,7 @@ fn start_looks_at_the_setup_after_waiting_its_turn() {
     let sandbox = Sandbox::installed();
     let turn = File::open(sandbox.data()).unwrap();
     turn.lock().unwrap();
-    let start = sandbox
-        .command(&["start"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    std::thread::sleep(Duration::from_millis(500));
+    let start = sandbox.run_until("Waiting for another dd-ferryman", &["start"]);
     std::fs::remove_file(sandbox.resolver()).unwrap();
     drop(turn);
 

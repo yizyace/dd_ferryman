@@ -347,8 +347,9 @@ mod tests {
         let error = lock(&this, Duration::from_millis(100)).unwrap_err();
         assert!(error.to_string().contains("another dd-ferryman command"));
 
+        // Another test that starts a program can hold on to it for a moment.
         drop(other);
-        assert!(lock(&this, Duration::from_millis(100)).is_ok());
+        assert!(lock(&this, Duration::from_secs(30)).is_ok());
     }
 
     /// Whoever is told to look for a stuck command must not end up with the

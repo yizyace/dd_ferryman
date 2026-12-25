@@ -1,7 +1,9 @@
 //! Sends real HTTPS requests through the proxy to a small scripted app.
 
-use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::fs::File;
+use std::io::Write;
+use std::sync::{Arc, mpsc};
+use std::time::Duration;
 
 use axum::body::Body;
 use dd_ferryman::proxy::ProxyState;
@@ -17,12 +19,14 @@ use rustls::{ClientConfig, RootCertStore};
 use tempfile::TempDir;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
 
-const PATIENCE: Duration = Duration::from_secs(2);
+/// Only a test that fails takes this long.
+const PATIENCE: Duration = Duration::from_secs(10);
 
 struct Proxy {
     addr: std::net::SocketAddr,
@@ -174,20 +178,29 @@ async fn a_port_that_takes_long_to_read_does_not_hold_up_other_apps() {
     let pipe = proxy.apps.path().join("stuck");
     let mkfifo = std::process::Command::new("mkfifo").arg(&pipe).status();
     assert!(mkfifo.unwrap().success());
-    let began = Instant::now();
-    std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(1500));
-        std::fs::write(pipe, "not a port").unwrap();
+    let (is_stuck, stuck) = oneshot::channel();
+    let (is_answered, answered) = mpsc::channel();
+    let writer = std::thread::spawn(move || {
+        // Takes until the proxy wants to read from it.
+        let mut pipe = File::options().write(true).open(pipe).unwrap();
+        is_stuck.send(()).unwrap();
+        let answered = answered.recv_timeout(PATIENCE / 2);
+        pipe.write_all(b"not a port").unwrap();
+        answered
     });
 
-    let (stuck, quick) = tokio::join!(proxy.get("stuck.test"), async {
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        (proxy.get("quick.test").await.status(), began.elapsed())
+    let (slow, quick) = tokio::join!(proxy.get("stuck.test"), async {
+        let stuck = timeout(PATIENCE, stuck).await;
+        stuck.expect("nobody reads from the pipe").unwrap();
+        let quick = proxy.get("quick.test").await;
+        let _ = is_answered.send(());
+        quick
     });
 
-    assert_eq!(quick.0, 200);
-    assert!(quick.1 < Duration::from_secs(1), "waited {:?}", quick.1);
-    assert_eq!(stuck.status(), 502);
+    let answered = writer.join().unwrap();
+    assert!(answered.is_ok(), "the other app had to wait");
+    assert_eq!(quick.status(), 200);
+    assert_eq!(slow.status(), 502);
 }
 
 /// Linking it again, as the page for unknown apps says, would not help.
