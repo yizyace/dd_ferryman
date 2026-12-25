@@ -46,11 +46,27 @@ jobs:
           echo "sha256=$SHA256" >> "$GITHUB_OUTPUT"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
 
+      # The same program, packed the way Homebrew stores it. Without this,
+      # Homebrew insists on a recent Xcode, although there is nothing to compile.
+      - name: Package bottle
+        id: bottle
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          ARCHIVE="dd-ferryman-${VERSION}.all.bottle.tar.gz"
+          mkdir -p "bottle/dd-ferryman/${VERSION}/bin"
+          install -m 555 dd-ferryman "bottle/dd-ferryman/${VERSION}/bin/"
+          tar czf "$ARCHIVE" -C bottle dd-ferryman
+          SHA256=$(shasum -a 256 "$ARCHIVE" | awk '{print $1}')
+          echo "archive=$ARCHIVE" >> "$GITHUB_OUTPUT"
+          echo "sha256=$SHA256" >> "$GITHUB_OUTPUT"
+
       - name: Create GitHub release
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
-          files: ${{ steps.package.outputs.archive }}
+          files: |
+            ${{ steps.package.outputs.archive }}
+            ${{ steps.bottle.outputs.archive }}
 
       - name: Update Homebrew tap
         env:
@@ -59,12 +75,19 @@ jobs:
         run: |
           VERSION="${{ steps.package.outputs.version }}"
           SHA256="${{ steps.package.outputs.sha256 }}"
+          BOTTLE_SHA256="${{ steps.bottle.outputs.sha256 }}"
 
           git clone "https://x-access-token:${TAP_GITHUB_TOKEN}@github.com/yizyace/homebrew-dd-ferryman.git" tap
           cd tap
 
           sed -i '' "s/version \".*\"/version \"${VERSION}\"/" Formula/dd-ferryman.rb
           sed -i '' "s/sha256 \".*\"/sha256 \"${SHA256}\"/" Formula/dd-ferryman.rb
+          sed -i '' "s/ all: \".*\"/ all: \"${BOTTLE_SHA256}\"/" Formula/dd-ferryman.rb
+
+          # Had one of these lines been missed, nobody could install this.
+          for VALUE in "$VERSION" "$SHA256" "$BOTTLE_SHA256"; do
+            grep -F "\"${VALUE}\"" Formula/dd-ferryman.rb
+          done
 
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
