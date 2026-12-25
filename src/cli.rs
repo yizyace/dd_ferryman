@@ -57,7 +57,7 @@ pub enum Commands {
                       the trust in the certificate authority, and ~/.dd-ferryman with the \
                       certificate authority and all linked apps. An untrusted copy of its \
                       certificate stays in the system keychain.\n\n\
-                      Requires sudo. macOS also asks for your password in a window.")]
+                      Requires sudo. macOS may also ask for your password in a window.")]
     Uninstall,
     /// Register an app for proxying on a .test domain
     #[command(long_about = "Register an app for proxying on a .test domain.\n\n\

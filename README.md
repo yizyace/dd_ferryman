@@ -33,7 +33,7 @@ That was the only `sudo`. From now on dd-ferryman runs as you, starts when you l
 | `dd-ferryman start` | Makes sure it is running. Fine to call at any time, also from scripts and agents: it succeeds if dd-ferryman is already up, and never asks for a password. |
 | `dd-ferryman stop` | Stops it until you run `start` or log in again. |
 | `dd-ferryman install` | Restarts it with the version that is installed now. |
-| `sudo dd-ferryman uninstall` | Removes the service, the certificate authority, `/etc/resolver/test` and your linked apps. macOS asks for your password in a window before it stops trusting the certificate, which stays in the system keychain without any effect. Run this before `brew uninstall`. |
+| `sudo dd-ferryman uninstall` | Removes the service, the certificate authority, `/etc/resolver/test` and your linked apps. macOS may ask for your password in a window before it stops trusting the certificate, which stays in the system keychain without any effect. Run this before `brew uninstall`. |
 
 To see the log live in your terminal, run `dd-ferryman stop` and then `dd-ferryman start --foreground`.
 

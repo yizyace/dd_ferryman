@@ -156,7 +156,7 @@ fn trust_ca(cert: &Path) -> Result<()> {
 pub fn distrust_ca(cert: &Path) -> Result<()> {
     // Or it looks stuck, because that window can be hidden behind others.
     println!(
-        "Removing trust in the certificate authority. macOS asks for your password in a window"
+        "Removing trust in the certificate authority. macOS may ask for your password in a window"
     );
     let status = Command::new("security")
         .args(["remove-trusted-cert", "-d"])
