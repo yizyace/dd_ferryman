@@ -465,6 +465,25 @@ fn a_daemon_confined_by_a_sandbox_does_not_blame_the_app() {
     assert!(!page.contains("Start the app"), "{page}");
 }
 
+/// Linking the app again, as the page for unknown apps says, would not help.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_daemon_that_may_not_look_at_the_apps_does_not_call_them_unknown() {
+    let sandbox = Sandbox::installed();
+    let linked = sandbox.run(&["link", "--name", "myapp", "--port", "3000"]);
+    assert!(linked.status.success(), "{}", stderr(&linked));
+    let apps = sandbox.data().join("apps");
+    let rule = format!("(deny file-read* (subpath {apps:?}))");
+    let started = sandbox.run_confined(&rule, &["start"]);
+    assert!(started.status.success(), "{}", stderr(&started));
+
+    let page = sandbox.visit("myapp.test");
+
+    assert!(page.contains("not allowed to look"), "{page}");
+    assert!(page.contains("dd-ferryman install"), "{page}");
+    assert!(!page.contains("dd-ferryman link"), "{page}");
+}
+
 /// Nor must it take files it is not allowed to see for missing ones. Agents are
 /// often kept away from private keys.
 #[cfg(target_os = "macos")]

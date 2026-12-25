@@ -15,6 +15,11 @@ use tracing::{debug, warn};
 
 pub const PORT_FILENAME: &str = ".dd-ferryman";
 
+/// What to do when macOS itself refuses something. A daemon has to live with
+/// that if the command that started it was confined.
+const LEAVE_THE_SANDBOX: &str = "It was probably started in a sandbox. \
+     Run this in a normal terminal: dd-ferryman install";
+
 #[derive(Clone)]
 pub struct ProxyState {
     apps_dir: PathBuf,
@@ -39,6 +44,8 @@ fn extract_app_name(host: &str) -> Option<&str> {
 #[derive(Debug, PartialEq, Eq)]
 enum NoPort {
     NotLinked,
+    /// Linked or not, dd-ferryman may not look.
+    Hidden,
     /// Linked, but this file is missing or does not hold a port number.
     In(PathBuf),
 }
@@ -50,8 +57,11 @@ fn read_port(path: &Path) -> Option<u16> {
 
 fn resolve_port(apps_dir: &Path, app_name: &str) -> Result<u16, NoPort> {
     let entry = apps_dir.join(app_name);
-    if std::fs::symlink_metadata(&entry).is_err() {
-        return Err(NoPort::NotLinked);
+    if let Err(e) = std::fs::symlink_metadata(&entry) {
+        return Err(match e.kind() {
+            ErrorKind::PermissionDenied => NoPort::Hidden,
+            _ => NoPort::NotLinked,
+        });
     }
     // Either holds the port itself, or links to a project or file that does.
     let mut file = match std::fs::read_link(&entry) {
@@ -145,6 +155,13 @@ fn no_port_page(app_name: &str, reason: &NoPort) -> Response {
                  Link it with: dd-ferryman link --name {app_name} --port <port>\n"
             ),
         ),
+        NoPort::Hidden => (
+            StatusCode::BAD_GATEWAY,
+            format!(
+                "dd-ferryman is running, but it is not allowed to look up {app_name}.test.\n\
+                 {LEAVE_THE_SANDBOX}\n"
+            ),
+        ),
         // Without the path, which is nobody's business on the local network.
         NoPort::In(_) => (
             StatusCode::BAD_GATEWAY,
@@ -163,11 +180,7 @@ fn no_port_page(app_name: &str, reason: &NoPort) -> Response {
 /// to restart the proxy instead of the app.
 fn app_failed_page(app_name: &str, port: u16, error: &legacy::Error) -> String {
     let (problem, fix) = if is_forbidden(error) {
-        (
-            "it is not allowed to connect to",
-            "It was probably started in a sandbox. \
-             Run this in a normal terminal: dd-ferryman install",
-        )
+        ("it is not allowed to connect to", LEAVE_THE_SANDBOX)
     } else if error.is_connect() {
         (
             "nothing is listening on",
@@ -185,8 +198,7 @@ fn app_failed_page(app_name: &str, port: u16, error: &legacy::Error) -> String {
     )
 }
 
-/// Whether macOS itself refused, which a daemon has to live with if the command
-/// that started it was confined.
+/// Whether macOS itself refused.
 fn is_forbidden(error: &legacy::Error) -> bool {
     std::iter::successors(error.source(), |&cause| cause.source())
         .filter_map(|cause| cause.downcast_ref::<std::io::Error>())
