@@ -15,10 +15,12 @@ use hyper_util::rt::TokioIo;
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, RootCertStore};
 use tempfile::TempDir;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::task::JoinHandle;
 use tokio::time::timeout;
 use tokio_rustls::TlsConnector;
+use tokio_rustls::client::TlsStream;
 
 const PATIENCE: Duration = Duration::from_secs(2);
 
@@ -57,13 +59,15 @@ impl Proxy {
         std::fs::write(self.apps.path().join(name), port.to_string()).unwrap();
     }
 
-    async fn send(&self, host: &str, request: Request<Body>) -> Response<Incoming> {
+    async fn connect(&self, host: &str) -> TlsStream<TcpStream> {
         let tcp = TcpStream::connect(self.addr).await.unwrap();
         let name = ServerName::try_from(host.to_owned()).unwrap();
-        let tls = self.tls.connect(name, tcp).await.unwrap();
-        let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
-            .await
-            .unwrap();
+        self.tls.connect(name, tcp).await.unwrap()
+    }
+
+    async fn send(&self, host: &str, request: Request<Body>) -> Response<Incoming> {
+        let tls = TokioIo::new(self.connect(host).await);
+        let (mut sender, connection) = hyper::client::conn::http1::handshake(tls).await.unwrap();
         tokio::spawn(connection);
         timeout(PATIENCE, sender.send_request(request))
             .await
@@ -222,4 +226,105 @@ async fn an_unknown_app_page_shows_how_to_link_it() {
         page.contains("dd-ferryman link --name ghost --port"),
         "{page}"
     );
+}
+
+/// Reads up to the empty line after the headers.
+async fn read_head(stream: &mut (impl AsyncRead + Unpin)) -> String {
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") {
+        let byte = timeout(PATIENCE, stream.read_u8()).await;
+        head.push(byte.expect("no headers in time").unwrap());
+    }
+    String::from_utf8(head).unwrap()
+}
+
+async fn assert_arrives(expected: &str, stream: &mut (impl AsyncRead + Unpin)) {
+    let mut received = vec![0; expected.len()];
+    let reading = timeout(PATIENCE, stream.read_exact(&mut received)).await;
+    reading
+        .expect("did not arrive in time")
+        .expect("the connection was closed");
+    assert_eq!(String::from_utf8_lossy(&received), expected);
+}
+
+/// An app that accepts one WebSocket and returns its end of the connection.
+async fn websocket_app() -> (u16, JoinHandle<TcpStream>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let accepted = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let request = read_head(&mut stream).await;
+        assert!(request.contains("upgrade: websocket"), "{request}");
+        // Rails greets the browser right away, so both can arrive as one.
+        let reply = "HTTP/1.1 101 Switching Protocols\r\n\
+                     connection: Upgrade\r\nupgrade: websocket\r\n\r\nwelcome";
+        stream.write_all(reply.as_bytes()).await.unwrap();
+        stream
+    });
+    (port, accepted)
+}
+
+/// Opens a WebSocket through the proxy. Returns the end of the browser and that
+/// of the app.
+async fn open_websocket(proxy: &Proxy) -> (TlsStream<TcpStream>, TcpStream) {
+    let (port, accepted) = websocket_app().await;
+    proxy.link("chat", port);
+    let mut browser = proxy.connect("chat.test").await;
+    // As Firefox puts it. Others leave out "keep-alive".
+    let request = "GET /cable HTTP/1.1\r\nhost: chat.test\r\n\
+                   connection: keep-alive, Upgrade\r\nupgrade: websocket\r\n\r\n";
+    browser.write_all(request.as_bytes()).await.unwrap();
+
+    let reply = read_head(&mut browser).await;
+    assert!(reply.starts_with("HTTP/1.1 101 "), "{reply}");
+    assert!(reply.contains("upgrade: websocket"), "{reply}");
+    assert_arrives("welcome", &mut browser).await;
+    (browser, accepted.await.unwrap())
+}
+
+#[tokio::test]
+async fn a_websocket_carries_messages_both_ways() {
+    let proxy = Proxy::start().await;
+    let (mut browser, mut app) = open_websocket(&proxy).await;
+
+    browser.write_all(b"from the browser").await.unwrap();
+    assert_arrives("from the browser", &mut app).await;
+
+    app.write_all(b"from the app").await.unwrap();
+    assert_arrives("from the app", &mut browser).await;
+}
+
+/// Or the app would go on sending to tabs that were closed long ago, and a page
+/// would not notice that it has to reconnect.
+#[tokio::test]
+async fn closing_a_websocket_on_one_side_closes_the_other() {
+    let proxy = Proxy::start().await;
+
+    let (browser, mut app) = open_websocket(&proxy).await;
+    drop(browser);
+    let left = timeout(PATIENCE, app.read(&mut [0; 1])).await;
+    assert!(matches!(left, Ok(Ok(0) | Err(_))), "{left:?}");
+
+    let (mut browser, app) = open_websocket(&proxy).await;
+    drop(app);
+    let left = timeout(PATIENCE, browser.read(&mut [0; 1])).await;
+    assert!(matches!(left, Ok(Ok(0) | Err(_))), "{left:?}");
+}
+
+#[tokio::test]
+async fn an_app_can_turn_a_websocket_down() {
+    let proxy = Proxy::start().await;
+    let reply = "HTTP/1.1 404 Not Found\r\ncontent-length: 7\r\n\r\nno chat";
+    proxy.link("quiet", app(reply, true).await);
+    let request = Request::get("/cable")
+        .header("host", "quiet.test")
+        .header("connection", "Upgrade")
+        .header("upgrade", "websocket");
+
+    let response = proxy
+        .send("quiet.test", request.body(Body::empty()).unwrap())
+        .await;
+
+    assert_eq!(response.status(), 404);
+    assert_eq!(text(response).await, "no chat");
 }

@@ -75,6 +75,19 @@ serves_the_app() {
     [ "$body" = "hello from the app" ] || fail "https://e2e.test says: $body"
 }
 
+passes_websockets_through() {
+    local reply
+    # Node checks what the app answers, as a browser would.
+    reply=$(NODE_EXTRA_CA_CERTS=$DATA/ca/ca.crt node -e '
+        const socket = new WebSocket("wss://e2e.test/");
+        socket.onopen = () => socket.send("hello through a WebSocket");
+        socket.onmessage = ({ data }) => process.stdout.write(data, () => process.exit());
+        socket.onerror = () => process.exit(1);
+        setTimeout(() => process.exit(1), 20000);
+    ') || fail "wss://e2e.test does not work"
+    [ "$reply" = "hello through a WebSocket" ] || fail "wss://e2e.test says: $reply"
+}
+
 # macOS takes a moment to notice a new file in /etc/resolver.
 wait_for_resolver() {
     for _ in $(seq 20); do lookup_seconds >/dev/null && break; sleep 0.5; done
@@ -124,6 +137,7 @@ upgraded_cleanly() {
     nothing_belongs_to_root
     looks_names_up_quickly
     serves_the_app
+    passes_websockets_through
 }
 
 step "Prepare"
@@ -144,9 +158,32 @@ echo "hello from the app" >"$WORK/site/index.html"
 # Not python3 -m http.server, which looks its own name up before it listens.
 # That can take a minute here.
 (cd "$WORK/site" && exec python3 -c '
+from base64 import b64encode
+from hashlib import sha1
 from http.server import SimpleHTTPRequestHandler
 from socketserver import ThreadingTCPServer
-ThreadingTCPServer(("127.0.0.1", 3000), SimpleHTTPRequestHandler).serve_forever()
+
+class App(SimpleHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def do_GET(self):
+        key = self.headers["Sec-WebSocket-Key"]
+        if key is None:
+            return super().do_GET()
+        accept = sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode())
+        self.send_response(101)
+        self.send_header("Connection", "Upgrade")
+        self.send_header("Upgrade", "websocket")
+        self.send_header("Sec-WebSocket-Accept", b64encode(accept.digest()).decode())
+        self.end_headers()
+        # Sends one short message back. Browsers mask what they send, apps do not.
+        size = self.rfile.read(2)[1] & 127
+        mask = self.rfile.read(4)
+        text = bytes(byte ^ mask[i % 4] for i, byte in enumerate(self.rfile.read(size)))
+        self.wfile.write(bytes([0x81, size]) + text)
+        self.close_connection = True
+
+ThreadingTCPServer(("127.0.0.1", 3000), App).serve_forever()
 ') >/dev/null 2>&1 &
 trap 'kill %1' EXIT
 curl -sS --retry 30 --retry-connrefused --retry-delay 1 http://127.0.0.1:3000/

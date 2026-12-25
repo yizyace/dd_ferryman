@@ -7,8 +7,10 @@ use axum::extract::State;
 use axum::http::{HeaderValue, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use hyper::Request;
+use hyper::upgrade::OnUpgrade;
 use hyper_util::client::legacy::{self, Client};
-use hyper_util::rt::TokioExecutor;
+use hyper_util::rt::{TokioExecutor, TokioIo};
+use tokio::io::copy_bidirectional;
 use tracing::{debug, warn};
 
 pub const PORT_FILENAME: &str = ".dd-ferryman";
@@ -63,7 +65,7 @@ fn resolve_port(apps_dir: &Path, app_name: &str) -> Result<u16, NoPort> {
 }
 
 #[allow(clippy::missing_panics_doc)]
-pub async fn handler(State(state): State<ProxyState>, req: axum::extract::Request) -> Response {
+pub async fn handler(State(state): State<ProxyState>, mut req: axum::extract::Request) -> Response {
     let host = req
         .headers()
         .get(header::HOST)
@@ -90,6 +92,7 @@ pub async fn handler(State(state): State<ProxyState>, req: axum::extract::Reques
 
     debug!(%app_name, port, "proxying request");
 
+    let browser = hyper::upgrade::on(&mut req);
     let (mut parts, body) = req.into_parts();
 
     let path_and_query = parts.uri.path_and_query().map_or("/", |pq| pq.as_str());
@@ -106,13 +109,31 @@ pub async fn handler(State(state): State<ProxyState>, req: axum::extract::Reques
     let upstream_req = Request::from_parts(parts, body);
 
     match state.client.request(upstream_req).await {
-        Ok(response) => response.map(Body::new),
+        Ok(mut response) => {
+            if response.status() == StatusCode::SWITCHING_PROTOCOLS {
+                let app = hyper::upgrade::on(&mut response);
+                tokio::spawn(async move {
+                    if let Err(e) = relay(browser, app).await {
+                        debug!(%app_name, error = %e, "WebSocket ended");
+                    }
+                });
+            }
+            response.map(Body::new)
+        }
         Err(e) => {
             warn!(%app_name, port, error = %e, "upstream connection failed");
             let page = app_failed_page(&app_name, port, &e);
             (StatusCode::BAD_GATEWAY, page).into_response()
         }
     }
+}
+
+/// Once the app has agreed to a WebSocket, the connection is no longer about
+/// HTTP. Passes on whatever either side sends until one of them hangs up.
+async fn relay(browser: OnUpgrade, app: OnUpgrade) -> Result<(), Box<dyn Error + Send + Sync>> {
+    let (browser, app) = tokio::try_join!(browser, app)?;
+    copy_bidirectional(&mut TokioIo::new(browser), &mut TokioIo::new(app)).await?;
+    Ok(())
 }
 
 fn no_port_page(app_name: &str, reason: &NoPort) -> Response {

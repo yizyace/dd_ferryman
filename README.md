@@ -120,7 +120,7 @@ This is a TCP server because HTTPS runs over TCP. It handles two jobs:
 
 **TLS termination.** During setup, dd-ferryman creates a local Certificate Authority (CA) and adds it to your macOS keychain. When a browser connects to `myapp.test:443`, dd-ferryman generates a certificate for `myapp.test` on the fly, signed by that CA. Because your system already trusts the CA, the browser trusts the certificate — no warnings, no self-signed cert hacks.
 
-**Reverse proxying.** The server reads the `Host` header from the incoming request (e.g. `myapp.test`), looks up `~/.dd-ferryman/apps/myapp` for a port number, and forwards the request to `http://127.0.0.1:<port>`. Your app just needs to listen on HTTP — dd-ferryman handles TLS termination.
+**Reverse proxying.** The server reads the `Host` header from the incoming request (e.g. `myapp.test`), looks up `~/.dd-ferryman/apps/myapp` for a port number, and forwards the request to `http://127.0.0.1:<port>`. Your app just needs to listen on HTTP — dd-ferryman handles TLS termination. WebSockets pass through as well, at `wss://myapp.test`.
 
 ### Why two servers?
 
