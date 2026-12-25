@@ -143,7 +143,7 @@ pub async fn handler(State(state): State<ProxyState>, mut req: axum::extract::Re
 }
 
 /// Once the app has agreed to a WebSocket, the connection is no longer about
-/// HTTP. Passes on whatever either side sends until one of them hangs up.
+/// HTTP. Passes on whatever either side sends until both have hung up.
 async fn relay(browser: OnUpgrade, app: OnUpgrade) -> Result<(), Box<dyn Error + Send + Sync>> {
     let (browser, app) = tokio::try_join!(browser, app)?;
     copy_bidirectional(&mut TokioIo::new(browser), &mut TokioIo::new(app)).await?;
