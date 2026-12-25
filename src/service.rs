@@ -249,15 +249,20 @@ fn lock(turn: &File, patience: Duration) -> Result<()> {
                 }
                 std::thread::sleep(Duration::from_millis(50));
             }
-            Err(TryLockError::WouldBlock) => bail!(
-                "another dd-ferryman command is still busy after {patience:?}\n\
-                 Find it with: pgrep -fl dd-ferryman"
-            ),
+            Err(TryLockError::WouldBlock) => bail!(still_busy(patience)),
             Err(TryLockError::Error(e)) => {
                 return Err(e).context("failed to wait for another dd-ferryman command");
             }
         }
     }
+}
+
+/// The pattern leaves out the daemon, whose command line ends in `--foreground`.
+fn still_busy(patience: Duration) -> String {
+    format!(
+        "another dd-ferryman command is still busy after {patience:?}\n\
+         Find it with: pgrep -fl 'dd-ferryman [a-z]*$'"
+    )
 }
 
 fn detach() -> Result<()> {
@@ -325,6 +330,10 @@ fn wait_until_running(log: &NewLogLines) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::process::Child;
+
+    use rustix::process::{Pid, Signal, kill_process_group};
+
     use super::*;
 
     /// Somebody may have suspended it with Ctrl-Z.
@@ -340,6 +349,42 @@ mod tests {
 
         drop(other);
         assert!(lock(&this, Duration::from_millis(100)).is_ok());
+    }
+
+    /// Whoever is told to look for a stuck command must not end up with the
+    /// daemon, which is fine.
+    #[test]
+    fn the_advice_for_finding_the_other_command_does_not_find_the_daemon() {
+        let pretend_to_be = |command_line: &str| {
+            Command::new("sh")
+                .args(["-c", "sleep 30; :"])
+                .args(command_line.split(' '))
+                .process_group(0)
+                .spawn()
+                .unwrap()
+        };
+        let mut daemon = pretend_to_be("/opt/homebrew/bin/dd-ferryman start --foreground");
+        let mut stuck = ["start", "stop", "install", "uninstall"]
+            .map(|command| pretend_to_be(&format!("dd-ferryman {command}")));
+
+        let advice = still_busy(Duration::from_secs(120));
+        let (_, command) = advice.split_once("Find it with: ").unwrap();
+        let output = Command::new("sh").args(["-c", command]).output().unwrap();
+
+        for child in stuck.iter_mut().chain([&mut daemon]) {
+            let group = Pid::from_child(child);
+            kill_process_group(group, Signal::KILL).unwrap();
+            child.wait().unwrap();
+        }
+        let listed = String::from_utf8(output.stdout).unwrap();
+        let lists = |child: &Child| {
+            let pid = child.id().to_string();
+            listed
+                .lines()
+                .any(|line| line.split(' ').next() == Some(&pid))
+        };
+        assert!(stuck.iter().all(lists), "{listed}");
+        assert!(!lists(&daemon), "{listed}");
     }
 
     fn sample() -> String {
