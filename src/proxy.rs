@@ -92,11 +92,15 @@ pub async fn handler(State(state): State<ProxyState>, mut req: axum::extract::Re
     // project is in a folder such as Documents. That must not hold up others.
     let (apps_dir, name) = (state.apps_dir, app_name.clone());
     let port = tokio::task::spawn_blocking(move || resolve_port(&apps_dir, &name)).await;
-    let port = match port.expect("looking up a port does not panic") {
-        Ok(port) => port,
-        Err(reason) => {
+    let port = match port {
+        Ok(Ok(port)) => port,
+        Ok(Err(reason)) => {
             warn!(%app_name, ?reason, "nowhere to send the request");
             return no_port_page(&app_name, &reason);
+        }
+        // The lookup was called off, because dd-ferryman is about to exit.
+        Err(_) => {
+            return (StatusCode::SERVICE_UNAVAILABLE, "dd-ferryman is stopping\n").into_response();
         }
     };
 
@@ -232,6 +236,20 @@ mod tests {
     #[test]
     fn extract_app_name_rejects_paths() {
         assert_eq!(extract_app_name("../ca/ca.crt.test"), None);
+    }
+
+    /// Whoever stops dd-ferryman would find a crash in the log otherwise.
+    #[test]
+    fn a_request_that_comes_while_stopping_is_turned_away() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let handle = runtime.handle().clone();
+        runtime.shutdown_background();
+        let request = Request::get("/").header("host", "myapp.test");
+        let state = State(ProxyState::new(PathBuf::new()));
+
+        let response = handle.block_on(handler(state, request.body(Body::empty()).unwrap()));
+
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
     }
 
     #[test]
