@@ -8,6 +8,8 @@ use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, KeyPair, KeyUsage
 
 use crate::paths;
 
+pub const NAME: &str = "dd-ferryman Local CA";
+
 pub struct CaBundle {
     pub cert: rcgen::Certificate,
     pub key_pair: KeyPair,
@@ -16,9 +18,7 @@ pub struct CaBundle {
 fn ca_params() -> CertificateParams {
     let mut params = CertificateParams::default();
     params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-    params
-        .distinguished_name
-        .push(DnType::CommonName, "dd-ferryman Local CA");
+    params.distinguished_name.push(DnType::CommonName, NAME);
     params
         .distinguished_name
         .push(DnType::OrganizationName, "dd-ferryman");

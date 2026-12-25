@@ -14,6 +14,7 @@ use crate::settings::{DNS_ADDR, OLD_SERVICE, RESOLVER_PATH};
 use crate::{paths, process, tls};
 
 const OLD_SERVICE_TARGET: &str = "system/com.dd-ferryman";
+const SYSTEM_KEYCHAIN: &str = "/Library/Keychains/System.keychain";
 
 /// For failures that look like a job for sudo, and are not.
 pub const NOT_A_JOB_FOR_SUDO: &str = "failed to start dd-ferryman. Using sudo would not help. \
@@ -142,8 +143,7 @@ pub fn ca_is_trusted(cert: &Path) -> Option<bool> {
 
 fn trust_ca(cert: &Path) -> Result<()> {
     let status = Command::new("security")
-        .args(["add-trusted-cert", "-d", "-k"])
-        .arg("/Library/Keychains/System.keychain")
+        .args(["add-trusted-cert", "-d", "-k", SYSTEM_KEYCHAIN])
         .arg(cert)
         .status()
         .context("failed to run security")?;
@@ -167,6 +167,34 @@ pub fn distrust_ca(cert: &Path) -> Result<()> {
         bail!("macOS still trusts the certificate authority");
     }
     Ok(())
+}
+
+/// What to do if macOS trusts a certificate authority of ours that is not in
+/// the data directory.
+pub fn leftover_trust() -> Option<String> {
+    let output = Command::new("security")
+        .args(["dump-trust-settings", "-d"])
+        .output()
+        .ok()?;
+    let name = tls::ca::NAME;
+    lists_our_ca(&String::from_utf8_lossy(&output.stdout)).then(|| {
+        format!(
+            "macOS still trusts a certificate authority called \"{name}\". Either another \
+             user of this Mac needs it, or its folder was deleted before uninstalling.\n\
+             If nobody needs it, list the hashes of that name and remove each of them. macOS \
+             may ask for your password in a window:\n  \
+             security find-certificate -a -Z -c \"{name}\" {SYSTEM_KEYCHAIN} | grep SHA-1\n  \
+             sudo security delete-certificate -t -Z <hash> {SYSTEM_KEYCHAIN}"
+        )
+    })
+}
+
+/// Reads the output of `security dump-trust-settings`.
+fn lists_our_ca(trusted: &str) -> bool {
+    trusted
+        .lines()
+        .filter_map(|line| line.strip_prefix("Cert ")?.split_once(": "))
+        .any(|(_, name)| name == tls::ca::NAME)
 }
 
 /// Whether macOS sends lookups of `.test` names here. Other tools, such as
@@ -229,6 +257,17 @@ mod tests {
         ] {
             assert_eq!(points_to(ours, resolver), expected, "{resolver}");
         }
+    }
+
+    #[test]
+    fn a_trusted_ca_called_like_ours_is_found_among_others() {
+        let others = "Number of trusted certs = 2\nCert 0: mkcert me@my-mac\n   \
+                      Number of trust settings : 2\nCert 1: not a dd-ferryman Local CA\n";
+        let ours = "Cert 2: dd-ferryman Local CA\n   Number of trust settings : 0\n";
+
+        assert!(!lists_our_ca(others));
+        assert!(lists_our_ca(&format!("{others}{ours}")));
+        assert!(!lists_our_ca(""));
     }
 
     /// Same name as the CA that may well be trusted on this machine.

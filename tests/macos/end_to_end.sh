@@ -112,15 +112,25 @@ everything_is_gone() {
     ! launchctl print "gui/$UID/com.dd-ferryman" >/dev/null 2>&1 || fail "the service is still loaded"
 }
 
-# To stop trusting a certificate, macOS opens a window and wants a password.
-# Nobody is here to type it, so for that one command something else steps in. It
-# keeps the certificate it was given, and does what an agent might do meanwhile.
+macos_trusts() { security verify-cert -l -L -p basic -c "$1" >/dev/null 2>&1; }
+
 uninstall() {
     keep_certificate
-    expect 0 "dd-ferryman is uninstalled" sudo env "PATH=$WORK/stubs:$PATH" "$FERRYMAN" uninstall
-    cmp "$WORK/untrusted.crt" "$WORK/ca.crt" || fail "that was not the certificate to stop trusting"
-    sudo rm "$WORK/untrusted.crt"
+    macos_trusts "$WORK/ca.crt" || fail "macOS does not trust it to begin with"
+    expect 0 "dd-ferryman is uninstalled" sudo env "PATH=$WORK/meanwhile:$PATH" "$FERRYMAN" uninstall
+    ! grep "still trusts" "$WORK/output" || fail "uninstall is wrong about that"
+    ! macos_trusts "$WORK/ca.crt" || fail "macOS still trusts the certificate authority"
+    macos_trusts "$WORK/other.crt" || fail "the certificate of another tool is not trusted any more"
     everything_is_gone
+}
+
+# Runs the commands that uninstall recommends, just as it prints them.
+follow_the_advice_about_trust() {
+    local list remove hash
+    { read -r list && read -r remove; } < <(grep '^  ' "$WORK/output")
+    for hash in $(bash -c "$list" | awk '{ print $3 }'); do
+        bash -c "${remove/<hash>/$hash}"
+    done
 }
 
 keep_certificate() { cp "$DATA/ca/ca.crt" "$WORK/ca.crt"; }
@@ -141,15 +151,21 @@ upgraded_cleanly() {
 }
 
 step "Prepare"
-mkdir -p "$WORK/bin" "$WORK/old" "$WORK/site" "$WORK/stubs" "$WORK/refuses"
-cat >"$WORK/stubs/security" <<EOF
+mkdir -p "$WORK/bin" "$WORK/old" "$WORK/site" "$WORK/meanwhile" "$WORK/refuses"
+# Before macOS stops trusting the last certificate, it opens a window and wants
+# a password. Nobody is here to type it, so there is one more, as with mkcert.
+openssl req -x509 -newkey rsa:2048 -nodes -days 30 -subj "/CN=another tool" \
+    -keyout "$WORK/other.key" -out "$WORK/other.crt" 2>/dev/null
+sudo security add-trusted-cert -d -k /Library/Keychains/System.keychain "$WORK/other.crt"
+# Where that window does open, it can take a while until somebody notices. This
+# does what an agent might do in the meantime.
+cat >"$WORK/meanwhile/security" <<EOF
 #!/bin/bash
-[ "\$1 \$2" = "remove-trusted-cert -d" ] || exec /usr/bin/security "\$@"
-cp "\$3" "$WORK/untrusted.crt"
-sudo -u "$USER" "$FERRYMAN" start
+[ "\$1" != remove-trusted-cert ] || sudo -u "$USER" "$FERRYMAN" start
+exec /usr/bin/security "\$@"
 EOF
 printf '#!/bin/bash\nexit 1\n' >"$WORK/refuses/security"
-chmod +x "$WORK/stubs/security" "$WORK/refuses/security"
+chmod +x "$WORK/meanwhile/security" "$WORK/refuses/security"
 curl -sSfL "$OLD_URL" -o "$WORK/old.tar.gz"
 echo "$OLD_SHA256  $WORK/old.tar.gz" | shasum -a 256 -c -
 tar xzf "$WORK/old.tar.gz" -C "$WORK/old"
@@ -240,6 +256,18 @@ echo "nameserver 127.0.0.1" | sudo tee "$RESOLVER" >/dev/null
 expect 0 "dd-ferryman is not installed" sudo "$FERRYMAN" uninstall
 [ -e "$RESOLVER" ] || fail "the resolver file of another tool is gone"
 sudo rm "$RESOLVER"
+
+step "Uninstall after somebody has deleted ~/.dd-ferryman"
+expect 0 "dd-ferryman is running" sudo "$FERRYMAN" install
+keep_certificate
+rm -r "$DATA"
+expect 0 "macOS still trusts" sudo "$FERRYMAN" uninstall
+everything_is_gone
+macos_trusts "$WORK/ca.crt" || fail "uninstall is wrong about that"
+follow_the_advice_about_trust
+! macos_trusts "$WORK/ca.crt" || fail "the advice does not help"
+expect 0 "dd-ferryman is not installed" sudo "$FERRYMAN" uninstall
+! grep "still trusts" "$WORK/output" || fail "uninstall is wrong about that"
 
 step "Upgrade from 0.1.1, started by hand"
 use_version "$OLD"
