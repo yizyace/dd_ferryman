@@ -88,7 +88,7 @@ pub fn run_as_root(user: User) -> Result<()> {
     }
 
     if resolver_is_configured()? != Some(true) {
-        write_resolver_file()?;
+        write_resolver_file(Path::new(&RESOLVER_PATH.get()), DNS_ADDR.addr()?)?;
     }
 
     // Nothing reads this any more, and a stale one is misleading.
@@ -217,22 +217,25 @@ fn points_to(server: SocketAddr, resolver: &str) -> bool {
     has("nameserver", &server.ip().to_string()) && has("port", &server.port().to_string())
 }
 
-fn write_resolver_file() -> Result<()> {
-    let path = RESOLVER_PATH.get();
-    match std::fs::read_to_string(&path) {
-        Ok(old) => println!(
-            "Replacing {path}, which pointed to another DNS server:\n{}",
+fn write_resolver_file(path: &Path, server: SocketAddr) -> Result<()> {
+    let name = path.display();
+    if let Ok(target) = std::fs::read_link(path) {
+        // Without the text, which may not be meant for everybody.
+        println!("Replacing {name}, which was a link to {}", target.display());
+    } else if let Ok(old) = std::fs::read_to_string(path) {
+        println!(
+            "Replacing {name}, which pointed to another DNS server:\n{}",
             old.trim_end()
-        ),
-        Err(_) => println!("Writing {path}"),
+        );
+    } else {
+        println!("Writing {name}");
     }
-    if let Some(parent) = Path::new(&path).parent() {
+    if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("failed to create {}", parent.display()))?;
     }
-    let server = DNS_ADDR.addr()?;
     let text = format!("nameserver {}\nport {}\n", server.ip(), server.port());
-    std::fs::write(&path, text).with_context(|| format!("failed to write {path}"))
+    paths::create_file(path, 0o644, &text)
 }
 
 #[cfg(test)]
@@ -257,6 +260,30 @@ mod tests {
         ] {
             assert_eq!(points_to(ours, resolver), expected, "{resolver}");
         }
+    }
+
+    /// Setup runs as root, which must not end up writing somewhere else.
+    #[test]
+    fn a_link_in_place_of_the_resolver_file_is_replaced_and_not_followed() {
+        let dir = tempfile::tempdir().unwrap();
+        let elsewhere = dir.path().join("elsewhere");
+        std::fs::write(&elsewhere, "precious").unwrap();
+        let resolver = dir.path().join("resolver/test");
+        std::fs::create_dir(dir.path().join("resolver")).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &resolver).unwrap();
+
+        // The second time, a file takes the place of a file.
+        for port in [9253, 9254] {
+            let server = SocketAddr::from(([127, 0, 0, 1], port));
+            write_resolver_file(&resolver, server).unwrap();
+
+            let meta = std::fs::symlink_metadata(&resolver).unwrap();
+            assert!(meta.is_file());
+            assert_eq!(meta.mode() & 0o777, 0o644);
+            let text = std::fs::read_to_string(&resolver).unwrap();
+            assert!(points_to(server, &text), "{text}");
+        }
+        assert_eq!(std::fs::read_to_string(&elsewhere).unwrap(), "precious");
     }
 
     #[test]
