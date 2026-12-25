@@ -456,6 +456,8 @@ fn start_shows_why_the_daemon_could_not_start() {
     assert_eq!(output.status.code(), Some(1), "{text}");
     assert!(text.contains("Address already in use"), "{text}");
     assert!(text.contains("Using sudo would not help"), "{text}");
+    // Scripts take that command as a sign that the setup is missing.
+    assert!(!text.contains("sudo dd-ferryman"), "{text}");
 }
 
 /// `launchctl disable` and `unload -w` last until somebody undoes them. `start`
