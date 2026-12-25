@@ -53,7 +53,7 @@ dd-ferryman install
 | You see | What it means | What to do |
 |---------|---------------|------------|
 | `dd-ferryman is not running` | It was stopped, or has not been started yet. | `dd-ferryman start` |
-| The same after every login | It is switched off in System Settings > General > Login Items & Extensions. That also stops it at once. | Switch it on there. `dd-ferryman start` works as well, but only until you log out. |
+| The same after every login | It is switched off in System Settings > General > Login Items & Extensions. That also stops it at once. | Switch it on there. `dd-ferryman start` only helps for the moment. |
 | `still needs its one-time setup` | Something only root can set up is missing. | `sudo dd-ferryman install`, with someone there to type the password |
 | `an older version that runs as root` | 0.1.x is still running. It works, but may not come back after a restart of your Mac. | `sudo dd-ferryman install` before that |
 | `Cannot tell whether dd-ferryman is running: this shell is not allowed to use the network` | Your shell is in a sandbox. This says nothing about dd-ferryman. | Run the command outside the sandbox |
