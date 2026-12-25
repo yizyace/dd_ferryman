@@ -458,6 +458,28 @@ fn start_shows_why_the_daemon_could_not_start() {
     assert!(text.contains("Using sudo would not help"), "{text}");
 }
 
+/// `launchctl disable` and `unload -w` last until somebody undoes them. `start`
+/// makes do without launchd then, and sends people to `install`.
+#[test]
+fn install_but_not_start_has_launchd_run_a_disabled_service_again() {
+    let sandbox = Sandbox::installed_with_stubs(&["keychain", "disabled"]);
+    let was_enabled = || {
+        let log = std::fs::read_to_string(sandbox.home.path().join("launchctl.log"));
+        log.unwrap().lines().any(|command| command == "enable")
+    };
+
+    let started = sandbox.run(&["start"]);
+    let text = stdout(&started);
+    assert!(started.status.success(), "{}", stderr(&started));
+    assert!(text.contains("does not start at login"), "{text}");
+    assert!(text.contains("dd-ferryman install"), "{text}");
+    assert!(!was_enabled());
+
+    let installed = sandbox.run(&["install"]);
+    assert!(installed.status.success(), "{}", stderr(&installed));
+    assert!(was_enabled());
+}
+
 /// When the old root daemon stops, macOS remembers its connections for up to a
 /// minute, and nobody else gets the port until then. A port that is taken but
 /// not listening behaves the same.

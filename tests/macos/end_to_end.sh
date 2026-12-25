@@ -216,6 +216,14 @@ expect 1 "dd-ferryman is not running" "$FERRYMAN" status
 expect 0 "dd-ferryman is running" "$FERRYMAN" start
 expect 0 "dd-ferryman is running" "$FERRYMAN" install
 
+step "Installing it again undoes launchctl disable"
+launchctl disable "gui/$UID/com.dd-ferryman"
+expect 0 "dd-ferryman stopped" "$FERRYMAN" stop
+expect 0 "plain background process" "$FERRYMAN" start
+expect 0 "does not start at login" "$FERRYMAN" status
+expect 0 "starts at login" "$FERRYMAN" install
+launchctl print "gui/$UID/com.dd-ferryman" >/dev/null || fail "launchd does not run it"
+
 step "Using sudo out of habit does not bring the root daemon back"
 expect 0 "dd-ferryman is running" sudo "$FERRYMAN" start
 expect 0 "dd-ferryman stopped" sudo "$FERRYMAN" stop

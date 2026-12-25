@@ -10,7 +10,7 @@ pub fn run() -> Result<()> {
     }
 
     println!("dd-ferryman stopped");
-    if service.is_installed() {
+    if service.starts_at_login() {
         println!(
             "It starts again when you next log in, or now with: dd-ferryman start\n\
              To remove it for good: sudo dd-ferryman uninstall"
