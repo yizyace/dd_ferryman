@@ -84,9 +84,12 @@ jobs:
           sed -i '' "s/sha256 \".*\"/sha256 \"${SHA256}\"/" Formula/dd-ferryman.rb
           sed -i '' "s/ all: \".*\"/ all: \"${BOTTLE_SHA256}\"/" Formula/dd-ferryman.rb
 
-          # Had one of these lines been missed, nobody could install this.
-          for VALUE in "$VERSION" "$SHA256" "$BOTTLE_SHA256"; do
-            grep -F "\"${VALUE}\"" Formula/dd-ferryman.rb
+          # Were one of these missing or wrong, nobody could install this.
+          for NAME in VERSION SHA256 BOTTLE_SHA256; do
+            if [ -z "${!NAME}" ] || ! grep -F "\"${!NAME}\"" Formula/dd-ferryman.rb; then
+              echo "::error::The formula has no ${NAME}"
+              exit 1
+            fi
           done
 
           git config user.name "github-actions[bot]"
