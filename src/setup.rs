@@ -14,6 +14,7 @@ use crate::settings::{DNS_ADDR, OLD_SERVICE, RESOLVER_PATH};
 use crate::{paths, process, tls};
 
 const OLD_SERVICE_TARGET: &str = "system/com.dd-ferryman";
+const SYSTEM_KEYCHAIN: &str = "/Library/Keychains/System.keychain";
 
 /// For failures that look like a job for sudo, and are not.
 pub const NOT_A_JOB_FOR_SUDO: &str = "failed to start dd-ferryman. Using sudo would not help. \
@@ -87,7 +88,7 @@ pub fn run_as_root(user: User) -> Result<()> {
     }
 
     if resolver_is_configured()? != Some(true) {
-        write_resolver_file()?;
+        write_resolver_file(Path::new(&RESOLVER_PATH.get()), DNS_ADDR.addr()?)?;
     }
 
     // Nothing reads this any more, and a stale one is misleading.
@@ -142,8 +143,7 @@ pub fn ca_is_trusted(cert: &Path) -> Option<bool> {
 
 fn trust_ca(cert: &Path) -> Result<()> {
     let status = Command::new("security")
-        .args(["add-trusted-cert", "-d", "-k"])
-        .arg("/Library/Keychains/System.keychain")
+        .args(["add-trusted-cert", "-d", "-k", SYSTEM_KEYCHAIN])
         .arg(cert)
         .status()
         .context("failed to run security")?;
@@ -156,7 +156,7 @@ fn trust_ca(cert: &Path) -> Result<()> {
 pub fn distrust_ca(cert: &Path) -> Result<()> {
     // Or it looks stuck, because that window can be hidden behind others.
     println!(
-        "Removing trust in the certificate authority. macOS asks for your password in a window"
+        "Removing trust in the certificate authority. macOS may ask for your password in a window"
     );
     let status = Command::new("security")
         .args(["remove-trusted-cert", "-d"])
@@ -167,6 +167,34 @@ pub fn distrust_ca(cert: &Path) -> Result<()> {
         bail!("macOS still trusts the certificate authority");
     }
     Ok(())
+}
+
+/// What to do if macOS trusts a certificate authority of ours that is not in
+/// the data directory.
+pub fn leftover_trust() -> Option<String> {
+    let output = Command::new("security")
+        .args(["dump-trust-settings", "-d"])
+        .output()
+        .ok()?;
+    let name = tls::ca::NAME;
+    lists_our_ca(&String::from_utf8_lossy(&output.stdout)).then(|| {
+        format!(
+            "macOS still trusts a certificate authority called \"{name}\". Either another \
+             user of this Mac needs it, or its folder was deleted before uninstalling.\n\
+             If nobody needs it, list the hashes of that name and remove each of them. macOS \
+             may ask for your password in a window:\n  \
+             security find-certificate -a -Z -c \"{name}\" {SYSTEM_KEYCHAIN} | grep SHA-1\n  \
+             sudo security delete-certificate -t -Z <hash> {SYSTEM_KEYCHAIN}"
+        )
+    })
+}
+
+/// Reads the output of `security dump-trust-settings`.
+fn lists_our_ca(trusted: &str) -> bool {
+    trusted
+        .lines()
+        .filter_map(|line| line.strip_prefix("Cert ")?.split_once(": "))
+        .any(|(_, name)| name == tls::ca::NAME)
 }
 
 /// Whether macOS sends lookups of `.test` names here. Other tools, such as
@@ -189,22 +217,25 @@ fn points_to(server: SocketAddr, resolver: &str) -> bool {
     has("nameserver", &server.ip().to_string()) && has("port", &server.port().to_string())
 }
 
-fn write_resolver_file() -> Result<()> {
-    let path = RESOLVER_PATH.get();
-    match std::fs::read_to_string(&path) {
-        Ok(old) => println!(
-            "Replacing {path}, which pointed to another DNS server:\n{}",
+fn write_resolver_file(path: &Path, server: SocketAddr) -> Result<()> {
+    let name = path.display();
+    if let Ok(target) = std::fs::read_link(path) {
+        // Without the text, which may not be meant for everybody.
+        println!("Replacing {name}, which was a link to {}", target.display());
+    } else if let Ok(old) = std::fs::read_to_string(path) {
+        println!(
+            "Replacing {name}, which pointed to another DNS server:\n{}",
             old.trim_end()
-        ),
-        Err(_) => println!("Writing {path}"),
+        );
+    } else {
+        println!("Writing {name}");
     }
-    if let Some(parent) = Path::new(&path).parent() {
+    if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("failed to create {}", parent.display()))?;
     }
-    let server = DNS_ADDR.addr()?;
     let text = format!("nameserver {}\nport {}\n", server.ip(), server.port());
-    std::fs::write(&path, text).with_context(|| format!("failed to write {path}"))
+    paths::create_file(path, 0o644, &text)
 }
 
 #[cfg(test)]
@@ -229,6 +260,41 @@ mod tests {
         ] {
             assert_eq!(points_to(ours, resolver), expected, "{resolver}");
         }
+    }
+
+    /// Setup runs as root, which must not end up writing somewhere else.
+    #[test]
+    fn a_link_in_place_of_the_resolver_file_is_replaced_and_not_followed() {
+        let dir = tempfile::tempdir().unwrap();
+        let elsewhere = dir.path().join("elsewhere");
+        std::fs::write(&elsewhere, "precious").unwrap();
+        let resolver = dir.path().join("resolver/test");
+        std::fs::create_dir(dir.path().join("resolver")).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &resolver).unwrap();
+
+        // The second time, a file takes the place of a file.
+        for port in [9253, 9254] {
+            let server = SocketAddr::from(([127, 0, 0, 1], port));
+            write_resolver_file(&resolver, server).unwrap();
+
+            let meta = std::fs::symlink_metadata(&resolver).unwrap();
+            assert!(meta.is_file());
+            assert_eq!(meta.mode() & 0o777, 0o644);
+            let text = std::fs::read_to_string(&resolver).unwrap();
+            assert!(points_to(server, &text), "{text}");
+        }
+        assert_eq!(std::fs::read_to_string(&elsewhere).unwrap(), "precious");
+    }
+
+    #[test]
+    fn a_trusted_ca_called_like_ours_is_found_among_others() {
+        let others = "Number of trusted certs = 2\nCert 0: mkcert me@my-mac\n   \
+                      Number of trust settings : 2\nCert 1: not a dd-ferryman Local CA\n";
+        let ours = "Cert 2: dd-ferryman Local CA\n   Number of trust settings : 0\n";
+
+        assert!(!lists_our_ca(others));
+        assert!(lists_our_ca(&format!("{others}{ours}")));
+        assert!(!lists_our_ca(""));
     }
 
     /// Same name as the CA that may well be trusted on this machine.

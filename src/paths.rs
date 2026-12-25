@@ -1,5 +1,6 @@
-use std::io::ErrorKind;
-use std::os::unix::fs::MetadataExt;
+use std::fs::OpenOptions;
+use std::io::{ErrorKind, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
@@ -44,6 +45,21 @@ fn create_dirs(dirs: &[PathBuf]) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Puts a new file in the place of whatever is there. Writing to what is there
+/// would follow a symlink, and setup runs as root.
+pub fn create_file(path: &Path, mode: u32, contents: &str) -> Result<()> {
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() != ErrorKind::NotFound => Err(e),
+        _ => OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(mode)
+            .open(path)
+            .and_then(|mut file| file.write_all(contents.as_bytes())),
+    }
+    .with_context(|| format!("failed to write {}", path.display()))
 }
 
 /// Hands over what `sudo` or an older version created as root, so the daemon

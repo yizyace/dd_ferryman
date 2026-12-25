@@ -106,7 +106,7 @@ pub async fn serve(
 
             if let Err(e) =
                 hyper_util::server::conn::auto::Builder::new(hyper_util::rt::TokioExecutor::new())
-                    .serve_connection(io, hyper_service)
+                    .serve_connection_with_upgrades(io, hyper_service)
                     .await
             {
                 debug!(error = %e, %peer_addr, "connection error");

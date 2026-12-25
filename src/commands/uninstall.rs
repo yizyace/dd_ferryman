@@ -46,7 +46,12 @@ pub fn run(user: User) -> Result<()> {
         cleanup.step(done, std::fs::remove_dir_all(&data_dir).map_err(Into::into));
     }
 
-    cleanup.finish()
+    cleanup.finish()?;
+    // It may be somebody else's, so that is not for us to remove.
+    if let Some(advice) = setup::leftover_trust() {
+        println!("{advice}");
+    }
+    Ok(())
 }
 
 #[derive(Default)]

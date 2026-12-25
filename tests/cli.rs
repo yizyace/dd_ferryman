@@ -6,7 +6,7 @@
 
 use std::collections::BTreeSet;
 use std::fs::File;
-use std::io::Read;
+use std::io::{BufRead, BufReader, Read};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::path::PathBuf;
 use std::process::{Child, Command, Output, Stdio};
@@ -93,6 +93,25 @@ impl Sandbox {
         self.command(args).output().unwrap()
     }
 
+    /// Starts a command and returns as soon as it says `text`.
+    fn run_until(&self, text: &str, args: &[&str]) -> Child {
+        let mut command = self.command(args);
+        command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut child = command.spawn().unwrap();
+        let mut output = BufReader::new(child.stdout.take().unwrap());
+        let said = output
+            .by_ref()
+            .lines()
+            .any(|line| line.unwrap().contains(text));
+        // It could not say anything more if this went away.
+        child.stdout = Some(output.into_inner());
+        if !said {
+            let output = child.wait_with_output().unwrap();
+            panic!("it never said {text:?}: {}", stderr(&output));
+        }
+        child
+    }
+
     /// Runs a command the way agents often do, with some of macOS off limits.
     #[cfg(target_os = "macos")]
     fn run_confined(&self, rule: &str, args: &[&str]) -> Output {
@@ -106,16 +125,21 @@ impl Sandbox {
             .unwrap()
     }
 
-    /// The page a browser would show.
     #[cfg(target_os = "macos")]
-    fn visit(&self, name: &str) -> String {
+    fn request(&self, name: &str) -> Output {
         let port = self.https.port();
-        let output = Command::new("curl")
+        Command::new("curl")
             .args(["--silent", "--show-error", "--insecure", "--max-time", "10"])
             .args(["--resolve", &format!("{name}:{port}:127.0.0.1")])
             .arg(format!("https://{name}:{port}/"))
             .output()
-            .unwrap();
+            .unwrap()
+    }
+
+    /// The page a browser would show.
+    #[cfg(target_os = "macos")]
+    fn visit(&self, name: &str) -> String {
+        let output = self.request(name);
         assert!(output.status.success(), "{}", stderr(&output));
         stdout(&output)
     }
@@ -341,6 +365,33 @@ fn stop_ends_a_daemon_that_was_started_by_hand() {
     assert_eq!(sandbox.run(&["status"]).status.code(), Some(1));
 }
 
+/// macOS may be asking whether dd-ferryman may read a folder, with nobody there
+/// to answer. Like that, reading from a pipe takes until somebody writes to it.
+#[cfg(target_os = "macos")]
+#[test]
+fn the_daemon_stops_even_while_it_waits_for_a_file() {
+    let sandbox = Sandbox::installed();
+    let apps = sandbox.data().join("apps");
+    std::fs::create_dir(&apps).unwrap();
+    let pipe = apps.join("stuck");
+    let mkfifo = Command::new("mkfifo").arg(&pipe).status();
+    assert!(mkfifo.unwrap().success());
+    let mut daemon = sandbox.start_daemon();
+
+    std::thread::scope(|scope| {
+        scope.spawn(|| sandbox.request("stuck.test"));
+        // Opening it takes until the daemon wants to read from it.
+        let (opened, open) = std::sync::mpsc::channel();
+        std::thread::spawn(move || opened.send(File::options().write(true).open(pipe)));
+        let writer = open.recv_timeout(Duration::from_secs(30));
+        let _never_writes = writer.expect("nobody reads from the pipe").unwrap();
+
+        let output = sandbox.run(&["stop"]);
+        assert!(output.status.success(), "{}", stderr(&output));
+        wait_until("the daemon ends", || daemon.0.try_wait().unwrap().is_some());
+    });
+}
+
 #[test]
 fn a_second_daemon_fails_clearly_and_leaves_the_first_alone() {
     let sandbox = Sandbox::installed();
@@ -405,6 +456,30 @@ fn start_shows_why_the_daemon_could_not_start() {
     assert_eq!(output.status.code(), Some(1), "{text}");
     assert!(text.contains("Address already in use"), "{text}");
     assert!(text.contains("Using sudo would not help"), "{text}");
+    // Scripts take that command as a sign that the setup is missing.
+    assert!(!text.contains("sudo dd-ferryman"), "{text}");
+}
+
+/// `launchctl disable` and `unload -w` last until somebody undoes them. `start`
+/// makes do without launchd then, and sends people to `install`.
+#[test]
+fn install_but_not_start_has_launchd_run_a_disabled_service_again() {
+    let sandbox = Sandbox::installed_with_stubs(&["keychain", "disabled"]);
+    let was_enabled = || {
+        let log = std::fs::read_to_string(sandbox.home.path().join("launchctl.log"));
+        log.unwrap().lines().any(|command| command == "enable")
+    };
+
+    let started = sandbox.run(&["start"]);
+    let text = stdout(&started);
+    assert!(started.status.success(), "{}", stderr(&started));
+    assert!(text.contains("does not start at login"), "{text}");
+    assert!(text.contains("dd-ferryman install"), "{text}");
+    assert!(!was_enabled());
+
+    let installed = sandbox.run(&["install"]);
+    assert!(installed.status.success(), "{}", stderr(&installed));
+    assert!(was_enabled());
 }
 
 /// When the old root daemon stops, macOS remembers its connections for up to a
@@ -415,16 +490,12 @@ fn start_waits_while_only_leftovers_hold_the_port() {
     let sandbox = Sandbox::installed();
     let leftovers = tokio::net::TcpSocket::new_v4().unwrap();
     leftovers.bind(sandbox.https).unwrap();
-    std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_secs(2));
-        drop(leftovers);
-    });
 
-    let output = sandbox.run(&["start"]);
+    let start = sandbox.run_until("Waiting for macOS to release", &["start"]);
+    drop(leftovers);
 
+    let output = start.wait_with_output().unwrap();
     assert!(output.status.success(), "{}", stderr(&output));
-    let text = stdout(&output);
-    assert!(text.contains("Waiting for macOS to release"), "{text}");
     assert!(TcpStream::connect(sandbox.https).is_ok());
 }
 
@@ -463,6 +534,25 @@ fn a_daemon_confined_by_a_sandbox_does_not_blame_the_app() {
     assert!(page.contains("not allowed to connect"), "{page}");
     assert!(page.contains("dd-ferryman install"), "{page}");
     assert!(!page.contains("Start the app"), "{page}");
+}
+
+/// Linking the app again, as the page for unknown apps says, would not help.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_daemon_that_may_not_look_at_the_apps_does_not_call_them_unknown() {
+    let sandbox = Sandbox::installed();
+    let linked = sandbox.run(&["link", "--name", "myapp", "--port", "3000"]);
+    assert!(linked.status.success(), "{}", stderr(&linked));
+    let apps = sandbox.data().join("apps");
+    let rule = format!("(deny file-read* (subpath {apps:?}))");
+    let started = sandbox.run_confined(&rule, &["start"]);
+    assert!(started.status.success(), "{}", stderr(&started));
+
+    let page = sandbox.visit("myapp.test");
+
+    assert!(page.contains("not allowed to look"), "{page}");
+    assert!(page.contains("dd-ferryman install"), "{page}");
+    assert!(!page.contains("dd-ferryman link"), "{page}");
 }
 
 /// Nor must it take files it is not allowed to see for missing ones. Agents are
@@ -546,16 +636,12 @@ fn a_command_that_waits_for_another_one_says_so() {
     let sandbox = Sandbox::installed();
     let turn = File::open(sandbox.data()).unwrap();
     turn.lock().unwrap();
-    std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_secs(2));
-        drop(turn);
-    });
 
-    let output = sandbox.run(&["start"]);
+    let start = sandbox.run_until("Waiting for another dd-ferryman", &["start"]);
+    drop(turn);
 
+    let output = start.wait_with_output().unwrap();
     assert!(output.status.success(), "{}", stderr(&output));
-    let text = stdout(&output);
-    assert!(text.contains("Waiting for another dd-ferryman"), "{text}");
 }
 
 /// While it waited, `uninstall` may have removed everything.
@@ -564,13 +650,7 @@ fn start_looks_at_the_setup_after_waiting_its_turn() {
     let sandbox = Sandbox::installed();
     let turn = File::open(sandbox.data()).unwrap();
     turn.lock().unwrap();
-    let start = sandbox
-        .command(&["start"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    std::thread::sleep(Duration::from_millis(500));
+    let start = sandbox.run_until("Waiting for another dd-ferryman", &["start"]);
     std::fs::remove_file(sandbox.resolver()).unwrap();
     drop(turn);
 

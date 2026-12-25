@@ -7,11 +7,18 @@ use axum::extract::State;
 use axum::http::{HeaderValue, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use hyper::Request;
+use hyper::upgrade::OnUpgrade;
 use hyper_util::client::legacy::{self, Client};
-use hyper_util::rt::TokioExecutor;
+use hyper_util::rt::{TokioExecutor, TokioIo};
+use tokio::io::copy_bidirectional;
 use tracing::{debug, warn};
 
 pub const PORT_FILENAME: &str = ".dd-ferryman";
+
+/// What to do when macOS itself refuses something. A daemon has to live with
+/// that if the command that started it was confined.
+const LEAVE_THE_SANDBOX: &str = "It was probably started in a sandbox. \
+     Run this in a normal terminal: dd-ferryman install";
 
 #[derive(Clone)]
 pub struct ProxyState {
@@ -37,6 +44,8 @@ fn extract_app_name(host: &str) -> Option<&str> {
 #[derive(Debug, PartialEq, Eq)]
 enum NoPort {
     NotLinked,
+    /// Linked or not, dd-ferryman may not look.
+    Hidden,
     /// Linked, but this file is missing or does not hold a port number.
     In(PathBuf),
 }
@@ -48,8 +57,11 @@ fn read_port(path: &Path) -> Option<u16> {
 
 fn resolve_port(apps_dir: &Path, app_name: &str) -> Result<u16, NoPort> {
     let entry = apps_dir.join(app_name);
-    if std::fs::symlink_metadata(&entry).is_err() {
-        return Err(NoPort::NotLinked);
+    if let Err(e) = std::fs::symlink_metadata(&entry) {
+        return Err(match e.kind() {
+            ErrorKind::PermissionDenied => NoPort::Hidden,
+            _ => NoPort::NotLinked,
+        });
     }
     // Either holds the port itself, or links to a project or file that does.
     let mut file = match std::fs::read_link(&entry) {
@@ -63,7 +75,7 @@ fn resolve_port(apps_dir: &Path, app_name: &str) -> Result<u16, NoPort> {
 }
 
 #[allow(clippy::missing_panics_doc)]
-pub async fn handler(State(state): State<ProxyState>, req: axum::extract::Request) -> Response {
+pub async fn handler(State(state): State<ProxyState>, mut req: axum::extract::Request) -> Response {
     let host = req
         .headers()
         .get(header::HOST)
@@ -80,16 +92,21 @@ pub async fn handler(State(state): State<ProxyState>, req: axum::extract::Reques
     // project is in a folder such as Documents. That must not hold up others.
     let (apps_dir, name) = (state.apps_dir, app_name.clone());
     let port = tokio::task::spawn_blocking(move || resolve_port(&apps_dir, &name)).await;
-    let port = match port.expect("looking up a port does not panic") {
-        Ok(port) => port,
-        Err(reason) => {
+    let port = match port {
+        Ok(Ok(port)) => port,
+        Ok(Err(reason)) => {
             warn!(%app_name, ?reason, "nowhere to send the request");
             return no_port_page(&app_name, &reason);
+        }
+        // The lookup was called off, because dd-ferryman is about to exit.
+        Err(_) => {
+            return (StatusCode::SERVICE_UNAVAILABLE, "dd-ferryman is stopping\n").into_response();
         }
     };
 
     debug!(%app_name, port, "proxying request");
 
+    let browser = hyper::upgrade::on(&mut req);
     let (mut parts, body) = req.into_parts();
 
     let path_and_query = parts.uri.path_and_query().map_or("/", |pq| pq.as_str());
@@ -106,13 +123,31 @@ pub async fn handler(State(state): State<ProxyState>, req: axum::extract::Reques
     let upstream_req = Request::from_parts(parts, body);
 
     match state.client.request(upstream_req).await {
-        Ok(response) => response.map(Body::new),
+        Ok(mut response) => {
+            if response.status() == StatusCode::SWITCHING_PROTOCOLS {
+                let app = hyper::upgrade::on(&mut response);
+                tokio::spawn(async move {
+                    if let Err(e) = relay(browser, app).await {
+                        debug!(%app_name, error = %e, "WebSocket ended");
+                    }
+                });
+            }
+            response.map(Body::new)
+        }
         Err(e) => {
             warn!(%app_name, port, error = %e, "upstream connection failed");
             let page = app_failed_page(&app_name, port, &e);
             (StatusCode::BAD_GATEWAY, page).into_response()
         }
     }
+}
+
+/// Once the app has agreed to a WebSocket, the connection is no longer about
+/// HTTP. Passes on whatever either side sends until both have hung up.
+async fn relay(browser: OnUpgrade, app: OnUpgrade) -> Result<(), Box<dyn Error + Send + Sync>> {
+    let (browser, app) = tokio::try_join!(browser, app)?;
+    copy_bidirectional(&mut TokioIo::new(browser), &mut TokioIo::new(app)).await?;
+    Ok(())
 }
 
 fn no_port_page(app_name: &str, reason: &NoPort) -> Response {
@@ -122,6 +157,13 @@ fn no_port_page(app_name: &str, reason: &NoPort) -> Response {
             format!(
                 "dd-ferryman is running, but no app is linked as {app_name}.test.\n\
                  Link it with: dd-ferryman link --name {app_name} --port <port>\n"
+            ),
+        ),
+        NoPort::Hidden => (
+            StatusCode::BAD_GATEWAY,
+            format!(
+                "dd-ferryman is running, but it is not allowed to look up {app_name}.test.\n\
+                 {LEAVE_THE_SANDBOX}\n"
             ),
         ),
         // Without the path, which is nobody's business on the local network.
@@ -142,11 +184,7 @@ fn no_port_page(app_name: &str, reason: &NoPort) -> Response {
 /// to restart the proxy instead of the app.
 fn app_failed_page(app_name: &str, port: u16, error: &legacy::Error) -> String {
     let (problem, fix) = if is_forbidden(error) {
-        (
-            "it is not allowed to connect to",
-            "It was probably started in a sandbox. \
-             Run this in a normal terminal: dd-ferryman install",
-        )
+        ("it is not allowed to connect to", LEAVE_THE_SANDBOX)
     } else if error.is_connect() {
         (
             "nothing is listening on",
@@ -164,8 +202,7 @@ fn app_failed_page(app_name: &str, port: u16, error: &legacy::Error) -> String {
     )
 }
 
-/// Whether macOS itself refused, which a daemon has to live with if the command
-/// that started it was confined.
+/// Whether macOS itself refused.
 fn is_forbidden(error: &legacy::Error) -> bool {
     std::iter::successors(error.source(), |&cause| cause.source())
         .filter_map(|cause| cause.downcast_ref::<std::io::Error>())
@@ -199,6 +236,20 @@ mod tests {
     #[test]
     fn extract_app_name_rejects_paths() {
         assert_eq!(extract_app_name("../ca/ca.crt.test"), None);
+    }
+
+    /// Whoever stops dd-ferryman would find a crash in the log otherwise.
+    #[test]
+    fn a_request_that_comes_while_stopping_is_turned_away() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let handle = runtime.handle().clone();
+        runtime.shutdown_background();
+        let request = Request::get("/").header("host", "myapp.test");
+        let state = State(ProxyState::new(PathBuf::new()));
+
+        let response = handle.block_on(handler(state, request.body(Body::empty()).unwrap()));
+
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
     }
 
     #[test]

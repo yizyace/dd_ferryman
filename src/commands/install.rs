@@ -11,6 +11,7 @@ pub fn run() -> Result<ExitCode> {
     setup::require()?;
 
     let service = Service::current()?;
+    service.enable()?;
     service.stop()?;
     service.start()?;
 

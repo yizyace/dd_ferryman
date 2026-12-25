@@ -23,7 +23,7 @@ pub fn run() -> Result<ExitCode> {
     let health = health::check()?;
     let started_by = if setup::has_old_service() {
         StartedBy::OldService
-    } else if Service::current()?.is_installed() {
+    } else if Service::current()?.starts_at_login() {
         StartedBy::Service
     } else {
         StartedBy::Nobody
@@ -54,7 +54,9 @@ fn report(
             let service_status = match started_by {
                 StartedBy::Service => "starts at login",
                 StartedBy::OldService => "starts at boot, through a service that runs as root",
-                StartedBy::Nobody => "not installed, keep it running with: dd-ferryman install",
+                StartedBy::Nobody => {
+                    "does not start at login, change that with: dd-ferryman install"
+                }
             };
             let upgrade = match started_by {
                 StartedBy::OldService => format!("\n{}\n", finish_upgrade(started_by)),
@@ -171,5 +173,15 @@ mod tests {
         assert!(text.contains("no hurry"), "{text}");
         assert!(text.contains("restart of this Mac"), "{text}");
         assert!(text.contains("sudo dd-ferryman install"), "{text}");
+    }
+
+    /// Its service starts it again, so nobody has to hurry.
+    #[test]
+    fn an_older_version_with_a_service_does_not_warn_of_a_restart() {
+        let text = report(&Health::Outdated, Some(true), &StartedBy::OldService).unwrap();
+
+        assert!(text.contains("when convenient"), "{text}");
+        assert!(text.contains("sudo dd-ferryman install"), "{text}");
+        assert!(!text.contains("restart of this Mac"), "{text}");
     }
 }

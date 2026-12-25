@@ -32,8 +32,8 @@ That was the only `sudo`. From now on dd-ferryman runs as you, starts when you l
 | `dd-ferryman status` | Says whether dd-ferryman is running, and what to do if it is not. Exits with 0 if it is running and with 1 if not. Changes nothing. |
 | `dd-ferryman start` | Makes sure it is running. Fine to call at any time, also from scripts and agents: it succeeds if dd-ferryman is already up, and never asks for a password. |
 | `dd-ferryman stop` | Stops it until you run `start` or log in again. |
-| `dd-ferryman install` | Restarts it with the version that is installed now. |
-| `sudo dd-ferryman uninstall` | Removes the service, the certificate authority, `/etc/resolver/test` and your linked apps. macOS asks for your password in a window before it stops trusting the certificate, which stays in the system keychain without any effect. Run this before `brew uninstall`. |
+| `dd-ferryman install` | Restarts it with the version that is installed now. If you had disabled the service with `launchctl`, this enables it again. |
+| `sudo dd-ferryman uninstall` | Removes the service, the certificate authority, `/etc/resolver/test` and your linked apps. macOS may ask for your password in a window before it stops trusting the certificate, which stays in the system keychain without any effect. Run this before `brew uninstall`. |
 
 To see the log live in your terminal, run `dd-ferryman stop` and then `dd-ferryman start --foreground`.
 
@@ -53,6 +53,7 @@ dd-ferryman install
 | You see | What it means | What to do |
 |---------|---------------|------------|
 | `dd-ferryman is not running` | It was stopped, or has not been started yet. | `dd-ferryman start` |
+| The same after every login | It is switched off in System Settings > General > Login Items & Extensions. That also stops it at once. | Switch it on there. `dd-ferryman start` only helps for the moment. |
 | `still needs its one-time setup` | Something only root can set up is missing. | `sudo dd-ferryman install`, with someone there to type the password |
 | `an older version that runs as root` | 0.1.x is still running. It works, but may not come back after a restart of your Mac. | `sudo dd-ferryman install` before that |
 | `Cannot tell whether dd-ferryman is running: this shell is not allowed to use the network` | Your shell is in a sandbox. This says nothing about dd-ferryman. | Run the command outside the sandbox |
@@ -60,8 +61,8 @@ dd-ferryman install
 | A page saying that nothing is listening on your app's port | dd-ferryman works. Your app is not running. | Start your app |
 | A page saying that no app is linked | dd-ferryman works. It does not know this name. | `dd-ferryman link` |
 | A page saying that the port is not set | dd-ferryman works. The linked folder has no `.dd-ferryman` file, or no port number in it. Or macOS does not let dd-ferryman read it, because it is in Documents, Desktop or Downloads. | `echo 3000 > .dd-ferryman` in that folder. For a protected folder, use [port mode](#port-mode---port). |
-| A page saying that it is not allowed to connect | dd-ferryman was started from a sandbox, so it is confined as well. | `dd-ferryman install` in a normal terminal |
-| `Waiting for another dd-ferryman command to finish` | Commands that start or stop it take turns. If this takes longer than a minute or two, the other one is stuck. | Find it with `pgrep -fl dd-ferryman` |
+| A page saying that it is not allowed to connect, or to look up an app | dd-ferryman was started from a sandbox, so it is confined as well. | `dd-ferryman install` in a normal terminal |
+| `Waiting for another dd-ferryman command to finish` | Commands that start or stop it take turns. If this takes longer than a minute or two, the other one is stuck. | Find it with `pgrep -fl 'dd-ferryman [a-z]*$'`, which leaves out dd-ferryman itself |
 
 ## Registering Apps
 
@@ -120,7 +121,7 @@ This is a TCP server because HTTPS runs over TCP. It handles two jobs:
 
 **TLS termination.** During setup, dd-ferryman creates a local Certificate Authority (CA) and adds it to your macOS keychain. When a browser connects to `myapp.test:443`, dd-ferryman generates a certificate for `myapp.test` on the fly, signed by that CA. Because your system already trusts the CA, the browser trusts the certificate — no warnings, no self-signed cert hacks.
 
-**Reverse proxying.** The server reads the `Host` header from the incoming request (e.g. `myapp.test`), looks up `~/.dd-ferryman/apps/myapp` for a port number, and forwards the request to `http://127.0.0.1:<port>`. Your app just needs to listen on HTTP — dd-ferryman handles TLS termination.
+**Reverse proxying.** The server reads the `Host` header from the incoming request (e.g. `myapp.test`), looks up `~/.dd-ferryman/apps/myapp` for a port number, and forwards the request to `http://127.0.0.1:<port>`. Your app just needs to listen on HTTP — dd-ferryman handles TLS termination. WebSockets pass through as well, at `wss://myapp.test`.
 
 ### Why two servers?
 

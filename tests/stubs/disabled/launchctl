@@ -1,0 +1,11 @@
+#!/bin/sh
+# Stands in for launchd when somebody has used `launchctl disable` on the service.
+echo "$1" >> "$HOME/launchctl.log"
+case $1 in
+print-disabled) printf '\t\t"%s" => disabled\n' "$DD_FERRYMAN_SERVICE_LABEL" ;;
+enable) ;;
+*)
+    echo "Bootstrap failed: 5: Input/output error" >&2
+    exit 1
+    ;;
+esac

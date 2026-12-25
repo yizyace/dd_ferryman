@@ -1,12 +1,12 @@
 use std::fs;
-use std::io::{ErrorKind, Write};
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, KeyPair, KeyUsagePurpose};
 
 use crate::paths;
+
+pub const NAME: &str = "dd-ferryman Local CA";
 
 pub struct CaBundle {
     pub cert: rcgen::Certificate,
@@ -16,9 +16,7 @@ pub struct CaBundle {
 fn ca_params() -> CertificateParams {
     let mut params = CertificateParams::default();
     params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-    params
-        .distinguished_name
-        .push(DnType::CommonName, "dd-ferryman Local CA");
+    params.distinguished_name.push(DnType::CommonName, NAME);
     params
         .distinguished_name
         .push(DnType::OrganizationName, "dd-ferryman");
@@ -73,23 +71,8 @@ fn ca_exists_in(dir: &Path) -> Result<bool> {
 
 fn save_ca_to(bundle: &CaBundle, dir: &Path) -> Result<()> {
     fs::create_dir_all(dir).context("failed to create CA directory")?;
-    create_file(&dir.join("ca.crt"), 0o644, &bundle.cert.pem())?;
-    create_file(&dir.join("ca.key"), 0o600, &bundle.key_pair.serialize_pem())
-}
-
-/// Puts a new file in the place of whatever is there. Writing to what is there
-/// would follow a symlink, and setup runs as root.
-fn create_file(path: &Path, mode: u32, contents: &str) -> Result<()> {
-    match fs::remove_file(path) {
-        Err(e) if e.kind() != ErrorKind::NotFound => Err(e),
-        _ => fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(mode)
-            .open(path)
-            .and_then(|mut file| file.write_all(contents.as_bytes())),
-    }
-    .with_context(|| format!("failed to write {}", path.display()))
+    paths::create_file(&dir.join("ca.crt"), 0o644, &bundle.cert.pem())?;
+    paths::create_file(&dir.join("ca.key"), 0o600, &bundle.key_pair.serialize_pem())
 }
 
 fn load_ca_from(dir: &Path) -> Result<CaBundle> {
